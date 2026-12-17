@@ -317,6 +317,7 @@ class WalkHud extends StatelessWidget {
     this.colour = Colors.white,
     this.arrow = 0,
     this.mirror = false,
+    this.ring = true,
   });
 
   final ScanArc arc;
@@ -325,8 +326,23 @@ class WalkHud extends StatelessWidget {
   final String text;
   final IconData icon;
   final Color colour;
-  final int arrow; // -1 left, +1 right, 2 either way, 0 none
+  final int arrow; // -1 left, +1 right, 2 either way, 3 up, -3 down, 0 none
   final bool mirror; // walking left: the ring runs right to left, the way the phone really moves
+  final bool ring; // the walk's dots (not while filling the gaps: the painted arm shows what is left)
+
+  Widget _vertical(int side) => Align(
+    alignment: Alignment(0, side > 0 ? -0.55 : 0.45),
+    child: AnimatedBuilder(
+      animation: pulse,
+      builder: (_, child) => Transform.translate(offset: Offset(0, -side * 8 * pulse.value), child: child),
+      child: Icon(
+        side > 0 ? Icons.keyboard_double_arrow_up_rounded : Icons.keyboard_double_arrow_down_rounded,
+        size: 64,
+        color: colour,
+        shadows: const [Shadow(blurRadius: 8, color: Colors.black87)],
+      ),
+    ),
+  );
 
   Widget _chevron(int side) => Align(
     alignment: Alignment(0.6 * side, 0),
@@ -346,9 +362,11 @@ class WalkHud extends StatelessWidget {
   Widget build(BuildContext context) => Stack(
     fit: StackFit.expand,
     children: [
-      CustomPaint(painter: _ArcPainter(arc, pulse, mirror, Listenable.merge([tick, pulse]))),
+      if (ring) CustomPaint(painter: _ArcPainter(arc, pulse, mirror, Listenable.merge([tick, pulse]))),
       if (arrow == -1 || arrow == 2) _chevron(-1),
       if (arrow == 1 || arrow == 2) _chevron(1),
+      if (arrow == 3) _vertical(1),
+      if (arrow == -3) _vertical(-1),
       Align(
         alignment: const Alignment(0, 0.66),
         child: AnimatedSwitcher(
@@ -420,7 +438,7 @@ class _ArcPainter extends CustomPainter {
     for (var k = 0; k < ScanArc.dots; k++) {
       final p = at(k / (ScanArc.dots - 1));
       final end = k == 0 || k == ScanArc.dots - 1;
-      final done = counts[k] >= ScanArc.need(k) && !free;
+      final done = a.dotDone(k) && !free;
       canvas.drawCircle(p, 9.5, edge);
       if (done) {
         canvas.drawCircle(p, 8, Paint()..color = kGreen);
@@ -437,6 +455,29 @@ class _ArcPainter extends CustomPainter {
       }
     }
     if (free) return;
+    // every photo: a tick just inside the ring where it was taken (holes show as missing ticks), and a hole the user
+    // must go back to in amber
+    Offset inside(double pos) => c + (at(pos / ScanArc.target) - c) * 0.94;
+    final g = a.gap;
+    if (g != null) {
+      final path = Path();
+      for (var p = g.$1; p <= g.$2; p += 1.5) {
+        final q = at(p / ScanArc.target);
+        p == g.$1 ? path.moveTo(q.dx, q.dy) : path.lineTo(q.dx, q.dy);
+      }
+      canvas.drawPath(path, Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 7 + 3 * pulse.value
+        ..strokeCap = StrokeCap.round
+        ..color = C.amber.withValues(alpha: 0.85));
+    }
+    final tick = Paint()..color = Colors.white.withValues(alpha: 0.9);
+    for (final p in a.shotPositions) {
+      if (p < -ScanArc.dotStep / 2 || p > ScanArc.target + ScanArc.dotStep / 2) continue;
+      final q = inside(p);
+      canvas.drawCircle(q, 3.2, edge);
+      canvas.drawCircle(q, 2.2, tick);
+    }
     // you: where the phone is on the walk now
     final me = at(a.position / ScanArc.target);
     canvas.drawCircle(me, 12, Paint()

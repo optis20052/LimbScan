@@ -274,6 +274,11 @@ def measure(mesh, step=5.0, tip=None, axis=None):
     j0 = n - 1
     while j0 > 0 and (arc[-1] - arc[j0] < 40 or (seen[j0] < 0.6 and arc[-1] - arc[j0] < 0.35 * L)):
         j0 -= 1
+    if axis is not None:
+        # the wrist found in the photos is known: start just above it. From the far end, more arm in the scan (6 Nov, an
+        # elbow, a shoulder) stopped at a narrow place up the arm: a wrist of 421 mm on a hand of 221
+        k0 = int(np.argmin(np.linalg.norm(pts - np.asarray(axis[0], float), axis=1)))
+        j0 = min(j0, int(np.searchsorted(arc, arc[k0] + 80.0)))
     m_i, i_stop = j0, None
     for k in range(j0 - 1, -1, -1):
         if girth[k] < girth[m_i]:

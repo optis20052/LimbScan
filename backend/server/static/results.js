@@ -79,6 +79,8 @@ function renderResult(id, s) {
   <div class="card" id="photos"><div class="row" style="align-items:center;flex-wrap:nowrap"><h2 style="flex:1;margin:0">Photos</h2>
     <label class="small mut" style="flex:0 0 auto;display:flex;gap:6px;align-items:center"><input type="checkbox" id="ph_out" checked> cut-out in red</label></div>
     <p class="small mut" id="ph_note" style="margin:6px 0 10px">Loading…</p><div class="phgrid" id="ph_grid"></div></div>
+  ${warningCard(s)}
+  ${agreedCard(s, f)}
   <div class="card"><h2>Measurements</h2><div class="grid">
     <div class="stat"><div class="v">${fmt(L.wrist?.girth_mm)}</div><div class="k">Wrist girth (mm)</div></div>
     <div class="stat"><div class="v">${fmt(L.wrist_plus_50?.girth_mm)}</div><div class="k">Girth wrist +50 mm</div></div>
@@ -147,3 +149,25 @@ function drawChart(c, m, cmp) {
   for (const [k, v] of Object.entries(m.landmarks).filter(([k, v]) => v.s_mm <= x1)) { x.fillStyle = '#3fb950'; x.beginPath(); x.arc(X(v.s_mm), Y(v.girth_mm), 4, 0, 7); x.fill(); x.fillText(k.replace('wrist_plus_', 'W+').replace('_max', ''), X(v.s_mm) + 5, Y(v.girth_mm) - 6); }
 }
 
+// The size the scans of this arm agree on (limbscan/agree.py): one scan's size is right to about 1 %, several scans of
+// the same arm settle it and show the one that is off.
+function agreedCard(s, f) {
+  const a = s.agreed; if (!a || a.scans < 2) return '';  // one scan is the result as it is
+  const pct = v => `${v >= 1 ? '+' : ''}${fmt((v - 1) * 100, 1)} %`;
+  const head = a.state === 'agreed' ? `Agreed size from ${a.agreeing} scans of this arm`
+    : 'The scans of this arm disagree: scan it once more';
+  const rows = a.members.map(m => `<tr><td>${esc(m.name)}</td><td>${fmt(m.wrist_mm)}</td><td>${pct(m.factor)}</td><td>${m.agrees ? 'agrees' : 'left out'}</td></tr>`).join('');
+  const g = a.girths, st = k => g[k] ? `<div class="stat"><div class="v">${fmt(g[k].agreed_mm)}</div><div class="k">${k.replace('wrist_plus_', 'Wrist +').replace('hand_max', 'Hand max').replace('wrist', 'Wrist')} (mm)</div></div>` : '';
+  return `<div class="card"><h2>${head}</h2>
+    <p class="small mut">This scan is ${pct(a.factor)} against the agreed size${a.agrees ? '' : ' and is left out of it'}.${a.best ? ' Its model needs the least resizing: print from this one.' : ''}</p>
+    ${a.state === 'agreed' ? `<div class="grid">${['wrist', 'wrist_plus_50', 'wrist_plus_100', 'wrist_plus_150', 'hand_max'].map(st).join('')}</div>
+    <div class="row" style="margin-top:10px"><a class="btn" href="${f('limb_agreed.stl')}">STL at the agreed size</a></div>` : ''}
+    <table style="margin-top:10px"><tr><th>Scan</th><th>Wrist (mm)</th><th>Size vs agreed</th><th></th></tr>${rows}</table></div>`;
+}
+
+// The phone's tracking moved its own frame during the scan (server: _size_warning): the size cannot be relied on.
+function warningCard(s) {
+  const w = s.warning; if (!w) return '';
+  return `<div class="card" style="border-color:#d29922"><h2 style="color:#d29922">Size not reliable: scan again</h2>
+    <p class="small">The phone's tracking lost its place during this scan (the arm ended up ${fmt(w.shift_mm / 10, 0)} cm from where the app had placed it). Scans like this came out 4–11 % wrong in size in four of six cases. The shape can still be looked at; do not print from it.</p></div>`;
+}

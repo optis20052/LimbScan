@@ -40,6 +40,7 @@ dependencies:
   flutter_tts: ^4.2.5
   webview_flutter: ^4.14.1
   path_provider: ^2.1.6
+  clock: ^1.1.1
   limb_capture:
     path: packages/limb_capture
 

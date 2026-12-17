@@ -16,6 +16,7 @@ import com.google.ar.core.CameraConfig
 import com.google.ar.core.CameraConfigFilter
 import com.google.ar.core.Config
 import com.google.ar.core.Coordinates2d
+import com.google.ar.core.ImageMetadata
 import com.google.ar.core.Session
 import com.google.ar.core.TrackingState
 import com.google.ar.core.exceptions.NotYetAvailableException
@@ -57,6 +58,7 @@ class ArCaptureView(private val activity: Activity, private val registry: ArView
     private var viewH = 0
     private var lastPoseEvent = 0L
     private var pendingCapture: Pair<String, MethodChannel.Result>? = null
+    @Volatile private var pendingMaxSide = 0  // >0: a small preview copy (phone calibration: the card is looked for in it)
     private var pendingHit: Pair<FloatArray, MethodChannel.Result>? = null
     private var pendingDepth: Pair<FloatArray, MethodChannel.Result>? = null
     private val encoder = Executors.newSingleThreadExecutor()
@@ -103,13 +105,19 @@ class ArCaptureView(private val activity: Activity, private val registry: ArView
             // largest CPU image on the back camera = the sharpest, most detailed photo we can keep
             val filter = CameraConfigFilter(s).setFacingDirection(CameraConfig.FacingDirection.BACK)
             val configs = s.getSupportedCameraConfigs(filter)
+            for (c in s.getSupportedCameraConfigs(CameraConfigFilter(s))) {
+                Log.i(TAG, "camera config: id ${c.cameraId} ${c.facingDirection} image ${c.imageSize} texture ${c.textureSize} " +
+                    "fps ${c.fpsRange} depth sensor ${c.depthSensorUsage} stereo ${c.stereoCameraUsage}")
+            }
             val best = configs.maxByOrNull { it.imageSize.width * it.imageSize.height }
             if (best != null) {
                 s.cameraConfig = best
                 cpuImageSize = intArrayOf(best.imageSize.width, best.imageSize.height)
             }
+            // test switch from the app's settings (shared_preferences key "fixedFocus")
+            val fixed = activity.getSharedPreferences("FlutterSharedPreferences", 0).getBoolean("flutter.fixedFocus", false)
             val cfg = Config(s).apply {
-                focusMode = Config.FocusMode.AUTO
+                focusMode = if (fixed) Config.FocusMode.FIXED else Config.FocusMode.AUTO
                 updateMode = Config.UpdateMode.LATEST_CAMERA_IMAGE
                 planeFindingMode = Config.PlaneFindingMode.DISABLED
                 lightEstimationMode = Config.LightEstimationMode.DISABLED
@@ -119,7 +127,7 @@ class ArCaptureView(private val activity: Activity, private val registry: ArView
             }
             s.configure(cfg)
             session = s
-            Log.i(TAG, "ARCore session: CPU image ${cpuImageSize[0]}x${cpuImageSize[1]}, focus AUTO, depth ${cfg.depthMode}")
+            Log.i(TAG, "ARCore session: CPU image ${cpuImageSize[0]}x${cpuImageSize[1]}, focus ${cfg.focusMode}, depth ${cfg.depthMode}")
         } catch (e: Throwable) {
             Log.e(TAG, "ARCore session failed", e)
             CrashLog.note(activity, "createSession", e)
@@ -151,7 +159,8 @@ class ArCaptureView(private val activity: Activity, private val registry: ArView
         } catch (e: Exception) { Log.w(TAG, "torch not supported: ${e.message}") }
     }
 
-    fun requestCapture(dir: String, result: MethodChannel.Result) {
+    fun requestCapture(dir: String, result: MethodChannel.Result, maxSide: Int = 0) {
+        pendingMaxSide = maxSide
         if (inFlight.get() >= 3) { result.error("busy", "encoder busy", null); return }
         synchronized(this) {
             if (pendingCapture != null) { result.error("busy", "capture pending", null); return }
@@ -253,6 +262,9 @@ class ArCaptureView(private val activity: Activity, private val registry: ArView
         background.draw(frame)
         val camera = frame.camera
         val tracking = camera.trackingState
+        if (tracking == TrackingState.TRACKING) {
+            registry.motion?.pose(frame.timestamp, camera.pose)
+        }
         val now = System.currentTimeMillis()
         val vp = viewProjection(camera)
         if (now - lastPoseEvent > 30) {  // ~30 Hz: guidance + AR overlays that must follow the camera smoothly
@@ -302,12 +314,17 @@ class ArCaptureView(private val activity: Activity, private val registry: ArView
         val intr = camera.imageIntrinsics
         val f = intr.focalLength; val c = intr.principalPoint; val dims = intr.imageDimensions
         val seg = limb.colourInfo()
+        val lens = lensOf(frame)
         val raw = FrameEncoder.copyYuv(image)
         image.close()
+        val maxSide = pendingMaxSide
+        // where the screen's corners land in the stored portrait picture (0..1): for drawing what is found in it
+        val vi = viewToImagePoints(camera, floatArrayOf(0f, 0f, 1f, 0f, 0f, 1f))
+        val viewInImage = (0 until 3).flatMap { k -> listOf((1f - vi[2 * k + 1]).toDouble(), vi[2 * k].toDouble()) }
         inFlight.incrementAndGet()
         encoder.execute {
             try {
-                val out = FrameEncoder.encodePortrait(raw, dir, now)
+                val out = FrameEncoder.encodePortrait(raw, dir, now, if (maxSide > 0) 85 else 95, maxSide)
                 // CPU image is landscape (sensor); stored JPEG is rotated 90 deg clockwise to portrait:
                 // (x, y) -> (H - 1 - y, x)  =>  fx' = fy, fy' = fx, cx' = H - cy, cy' = cx
                 val k = listOf(f[1].toDouble(), f[0].toDouble(), (dims[1] - c[1]).toDouble(), c[0].toDouble())
@@ -317,11 +334,43 @@ class ArCaptureView(private val activity: Activity, private val registry: ArView
                     "t" to now, "src" to "arcore", "cpuImage" to listOf(dims[0], dims[1])
                 )
                 if (seg != null) map["seg"] = seg
+                map["viewInImage"] = viewInImage
+                map.putAll(lens)
                 main.post { result.success(map) }
             } catch (e: Throwable) {
                 main.post { result.error("encode", e.message, null) }
             } finally { inFlight.decrementAndGet() }
         }
+    }
+
+    /** How far the lens is focused for this frame (dioptres, 1/m) and whether the autofocus had settled: a measure of the
+     *  distance to the hand that does not come from the motion tracking, so it can check the model's size. */
+    private fun lensOf(frame: com.google.ar.core.Frame): Map<String, Any> {
+        val out = HashMap<String, Any>(lensInfo)
+        try {
+            val m = frame.imageMetadata
+            out["focus"] = m.getFloat(ImageMetadata.LENS_FOCUS_DISTANCE).toDouble()
+            out["afState"] = m.getByte(ImageMetadata.CONTROL_AF_STATE).toInt()
+        } catch (e: Exception) {
+            Log.w(TAG, "no focus distance on this frame: $e")
+        }
+        return out
+    }
+
+    /** What the phone says about its focus readings: 0 uncalibrated, 1 approximate, 2 calibrated. */
+    private val lensInfo: Map<String, Any> by lazy {
+        val out = HashMap<String, Any>()
+        try {
+            val cm = activity.getSystemService(android.content.Context.CAMERA_SERVICE) as android.hardware.camera2.CameraManager
+            val c = cm.getCameraCharacteristics(session!!.cameraConfig.cameraId)
+            val K = android.hardware.camera2.CameraCharacteristics.LENS_INFO_FOCUS_DISTANCE_CALIBRATION
+            c.get(K)?.let { out["focusCal"] = it }
+            c.get(android.hardware.camera2.CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE)?.let { out["focusMin"] = it.toDouble() }
+            Log.i(TAG, "lens: focus calibration ${out["focusCal"]}, minimum focus ${out["focusMin"]} dioptres")
+        } catch (e: Exception) {
+            Log.w(TAG, "no lens information: $e")
+        }
+        out
     }
 
     /** Small portrait copy of the camera image + where each on-screen grid cell lands in it, then segment. */
@@ -339,7 +388,9 @@ class ArCaptureView(private val activity: Activity, private val registry: ArView
      *  themselves: screen point -> viewing ray (preview projection) -> physical camera frame -> CPU image intrinsics.
      *  ARCore's transformCoordinates2d assumes the CPU image covers the same field of view as the preview, which is not
      *  true for the large 4:3 image we analyse (the outline came out stretched and shifted). */
-    private fun viewToImage(camera: com.google.ar.core.Camera): FloatArray {
+    private fun viewToImage(camera: com.google.ar.core.Camera): FloatArray = viewToImagePoints(camera, viewGrid)
+
+    private fun viewToImagePoints(camera: com.google.ar.core.Camera, viewGrid: FloatArray): FloatArray {
         val proj = FloatArray(16)
         camera.getProjectionMatrix(proj, 0, 0.03f, 20f)
         val rel = camera.pose.inverse().compose(camera.displayOrientedPose)  // display camera -> sensor camera

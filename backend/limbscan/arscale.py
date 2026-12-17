@@ -28,6 +28,9 @@ def ar_position_mm(meta):
     return ar_pose(meta)[:3, 3] * 1000.0
 
 
+TRUST_MM = 50.0  # the two camera paths differ by more than this: the phone's tracking cannot be used as a whole
+
+
 def intrinsics(meta, width, height):
     """(fx, fy, cx, cy) in pixels of the stored image from a WebXR projection matrix, if present."""
     if meta.get('K'):  # native app (ARCore / ARKit): exact intrinsics of the stored image
@@ -46,6 +49,31 @@ def intrinsics(meta, width, height):
     return fx * s, fy * s, cx * s, cy * s
 
 
+def tracking_jumped(metas, speed=350):
+    """The phone's tracking lost its place during the scan: between two photos it reports a move no hand-held walk
+    makes (mm/s; walks measure up to about 220). Open halls and shiny floors did this on 6 Nov, up to 4 m off."""
+    m = sorted((v for v in metas.values() if 'pose' in v and 't' in v), key=lambda v: v['t'])
+    return any(np.linalg.norm(ar_position_mm(b) - ar_position_mm(a)) / max(b['t'] - a['t'], 10) * 1000 > speed
+               for a, b in zip(m, m[1:]))
+
+
+def _good_stretch(src, dst, min_frames, residual=15.0, extent=250.0):
+    """(first, end) of the longest run of photos in capture order where the two camera paths agree, or None. A jump in
+    the phone's tracking leaves two good runs that no single fit matches."""
+    n = len(src)
+    for size in range(n, min_frames - 1, -1):
+        best = None
+        for a in range(n - size + 1):
+            k = np.arange(a, a + size)
+            sc, R, t = umeyama(src[k], dst[k])
+            res = float(np.median(np.linalg.norm((sc * (R @ src[k].T)).T + t - dst[k], axis=1)))
+            if res < residual and np.linalg.norm(dst[k].max(0) - dst[k].min(0)) > extent and (best is None or res < best[0]):
+                best = (res, a, a + size)
+        if best:
+            return best[1:]
+    return None
+
+
 def recover_ar(rec, metas, log=print, min_frames=12, local=None):
     """Return (scale mm/unit, R, t, stats). R, t map SfM -> AR world (mm, gravity-aligned)."""
     src, dst, names = [], [], []
@@ -58,7 +86,8 @@ def recover_ar(rec, metas, log=print, min_frames=12, local=None):
         names.append(im.name)
     if len(src) < min_frames:
         raise RuntimeError(f'Only {len(src)} photos with AR tracking were reconstructed (need {min_frames}).')
-    src, dst = np.array(src), np.array(dst)
+    order = np.argsort(names)
+    src, dst, names = np.array(src)[order], np.array(dst)[order], [names[i] for i in order]
     keep = np.ones(len(src), bool)
     for _ in range(4):  # trimmed refit: drop frames where tracking jumped or the limb moved most
         s, R, t = umeyama(src[keep], dst[keep])
@@ -69,17 +98,26 @@ def recover_ar(rec, metas, log=print, min_frames=12, local=None):
             break
         keep = new
     s, R, t = umeyama(src[keep], dst[keep])
-    s_path = s
     res = np.linalg.norm((s * (R @ src.T)).T + t - dst, axis=1)  # (the checks on the residual stay on the path fit)
+    stretch = None
+    if np.median(res[keep]) > TRUST_MM:  # the whole path cannot be fitted: the longest stretch that can
+        stretch = _good_stretch(src, dst, max(min_frames, int(0.35 * len(src))))
+        if stretch:
+            keep = np.zeros(len(src), bool)
+            keep[stretch[0]:stretch[1]] = True
+            s, R, t = umeyama(src[keep], dst[keep])
+            res = np.linalg.norm((s * (R @ src.T)).T + t - dst, axis=1)
+            log(f'[ar] photos and tracking disagree as a whole: scale from photos {stretch[0]}-{stretch[1] - 1} of {len(src)}')
+    s_path = s
     if (LOCAL if local is None else local):
         # the scale from short moves between photos taken close together (median ratio of AR / SfM displacement):
         # AR tracking drifts slowly over a scan, and one similarity over the whole path absorbs that drift as scale
         # (printed hand, 31 Oct: drift 50-60 mm on 13 photos, whole path 3.5 % small, short moves 0.9 %)
         # (14 printed-hand scans of known size, 31 Oct: mean |error| 1.25 %, worst 4.1 %; whole path 1.39 % / 5.1 %;
         # combining both was 1.14 % on average but worse on single scans, so not used)
-        order = np.argsort(names)
+        use = np.where(keep)[0] if stretch else np.arange(len(src))
         r = [np.linalg.norm(dst[j] - dst[i]) / np.linalg.norm(src[j] - src[i])
-             for k, i in enumerate(order) for j in order[k + 1:k + 6]
+             for k, i in enumerate(use) for j in use[k + 1:k + 6]
              if np.linalg.norm(dst[j] - dst[i]) > 30 and np.linalg.norm(src[j] - src[i]) > 0]
         if len(r) >= 3 * min_frames:
             s = float(np.median(r))
@@ -97,7 +135,7 @@ def recover_ar(rec, metas, log=print, min_frames=12, local=None):
         'reference': 'phone AR tracking', 'method': 'ar',
         'scale_mm_per_unit': float(s), 'ar_frames': int(keep.sum()), 'ar_frames_total': len(src),
         'ar_path_mm': extent, 'ar_residual_median_mm': float(np.median(res[keep])),
-        'ar_scale_spread_pct': spread,
+        'ar_scale_spread_pct': spread, 'ar_stretch': list(stretch) if stretch else None,
         # generic QA fields used by the report
         'edge_vs_sheet_pct': spread, 'scale_sheet': None, 'scale_edge': None, 'sheet_fits': [], 'markers': 0,
         'corners': 0, 'images_with_markers': 0, 'median_reproj_px': None, 'mat_planarity_mm': None,

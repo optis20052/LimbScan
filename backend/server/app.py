@@ -78,21 +78,32 @@ def _wait_prefetch(sid, limit=30.0):
 def worker():
     while True:
         sid = jobs_q.get()
-        _wait_prefetch(sid)
-        d = DATA / 'scans' / sid
-        meta = json.loads((d / 'meta.json').read_text())
-        meta['started'] = time.time(); (d / 'meta.json').write_text(json.dumps(meta))
-        with open(d / 'pipeline.out', 'a') as f:
-            subprocess.run([PY, '-m', 'limbscan.pipeline', str(d)], cwd=ROOT, stdout=f, stderr=subprocess.STDOUT)
-        st = json.loads((d / 'status.json').read_text()) if (d / 'status.json').exists() else {}
-        meta = json.loads((d / 'meta.json').read_text())  # read again: the scan may have been renamed meanwhile
-        meta['finished'] = time.time(); (d / 'meta.json').write_text(json.dumps(meta))
-        if st.get('stage') == 'done' and os.environ.get('LIMBSCAN_GS_HOST'):
-            detail_q.put(d)  # palm + fingers from 2DGS on the GPU PC (~15 min): the quick result is already there
-        if st.get('stage') == 'done' and os.environ.get('LIMBSCAN_AUTO_COMPARE') == '1':
-            # off by default: comparing every scan with every reference keeps all CPU cores busy for minutes; run
-            # limbscan.compare by hand for validation scans
-            compare_q.put(d)
+        try:
+            _run_job(sid)
+        except Exception as e:  # noqa: BLE001
+            # one job must never stop the queue: a scan deleted while it was processing killed this thread and every
+            # scan after it waited for ever (8 Nov)
+            print(f'[worker] {sid}: {e!r}', flush=True)
+
+
+def _run_job(sid):
+    _wait_prefetch(sid)
+    d = DATA / 'scans' / sid
+    meta = json.loads((d / 'meta.json').read_text())
+    meta['started'] = time.time(); (d / 'meta.json').write_text(json.dumps(meta))
+    with open(d / 'pipeline.out', 'a') as f:
+        subprocess.run([PY, '-m', 'limbscan.pipeline', str(d)], cwd=ROOT, stdout=f, stderr=subprocess.STDOUT)
+    st = json.loads((d / 'status.json').read_text()) if (d / 'status.json').exists() else {}
+    meta = json.loads((d / 'meta.json').read_text())  # read again: the scan may have been renamed meanwhile
+    meta['finished'] = time.time(); (d / 'meta.json').write_text(json.dumps(meta))
+    if st.get('stage') == 'done':
+        _agree(meta.get('group') or sid)
+    if st.get('stage') == 'done' and os.environ.get('LIMBSCAN_GS_HOST'):
+        detail_q.put(d)  # palm + fingers from 2DGS on the GPU PC (~15 min): the quick result is already there
+    if st.get('stage') == 'done' and os.environ.get('LIMBSCAN_AUTO_COMPARE') == '1':
+        # off by default: comparing every scan with every reference keeps all CPU cores busy for minutes; run
+        # limbscan.compare by hand for validation scans
+        compare_q.put(d)
 
 
 compare_q: 'queue.Queue[Path]' = queue.Queue()
@@ -129,7 +140,30 @@ def comparer():
                 print('compare failed', e)
 
 
+def autostarter():
+    """Scans the phone finished but never started: the app sends its motion log just before the start request, so a
+    scan with the motion log, photos and no status after 2 minutes lost its start on the way (10 Nov, 112c: a network
+    blip failed the size photos' upload and the start; the scan sat at 'capturing'). Discarded scans are deleted by
+    the app, so they are not started."""
+    while True:
+        time.sleep(30)
+        try:
+            for d in (DATA / 'scans').iterdir():
+                mo = d / 'motion.csv.gz'
+                if (d / 'status.json').exists() or not mo.exists() or time.time() - mo.stat().st_mtime < 120:
+                    continue
+                if not (d / 'input').is_dir() or sum(1 for _ in (d / 'input').glob('*.jpg')) < 20:
+                    continue
+                (d / 'status.json').write_text(json.dumps({'stage': 'queued', 'progress': 0,
+                                                           'position': jobs_q.qsize() + 1}))
+                print(f'[autostart] {d.name}: finished on the phone, no start received: queued', flush=True)
+                jobs_q.put(d.name)
+        except Exception as e:  # noqa: BLE001
+            print(f'[autostart] {e!r}', flush=True)
+
+
 threading.Thread(target=worker, daemon=True).start()
+threading.Thread(target=autostarter, daemon=True).start()
 threading.Thread(target=comparer, daemon=True).start()
 threading.Thread(target=detailer, daemon=True).start()
 if PREFETCH:  # a few in parallel: a photo takes ~0.8 s to prepare, the phone sends one every ~0.5 s
@@ -161,12 +195,71 @@ def markers_pdf():
 
 
 @app.post('/api/scans')
-def create_scan(name: str = Form('')):
+def create_scan(name: str = Form(''), group: str = Form('')):
+    """group: the scans of one arm share it (the app's "Scan the same arm again" sends the first scan's); their sizes
+    are compared and one agreed size comes out (limbscan/agree.py). A scan on its own is its own group."""
     sid = time.strftime('%Y%m%d-%H%M%S-') + uuid.uuid4().hex[:4]
     d = DATA / 'scans' / sid
     (d / 'input').mkdir(parents=True)
-    (d / 'meta.json').write_text(json.dumps({'id': sid, 'name': name or sid, 'created': time.time()}))
-    return {'id': sid}
+    if group and not re.fullmatch(r'[A-Za-z0-9_-]{4,64}', group):
+        raise HTTPException(400, 'bad group')
+    (d / 'meta.json').write_text(json.dumps({'id': sid, 'name': name or sid, 'created': time.time(), 'group': group or sid}))
+    return {'id': sid, 'group': group or sid}
+
+
+def _agree(group):
+    """The agreed size of a group of scans worked out again (after one of them finished or was deleted)."""
+    try:
+        from limbscan.agree import update
+        update(DATA / 'scans', group, log=lambda m: print(m, flush=True))
+    except Exception as e:  # noqa: BLE001
+        print(f'[agree] {group}: {e!r}', flush=True)
+
+
+_WARN = {}  # scan dir -> (log's mtime, warning)
+
+
+def _size_warning(d):
+    """{'kind': 'tracking', 'shift_mm': n} when the phone's tracking moved its own frame during the scan, else None.
+
+    The app places the arm in the tracking's frame before the walk; the server finds the hand again in the photos, with
+    their tracked poses, and logs how far apart the two are. Up to 15 mm in a normal scan. Over 100 mm the tracking
+    started again or re-found its place in between, and the size it gives cannot be relied on: of 24 scans (10-12 Nov)
+    6 had it and 4 of those were 4-11 % off in size (5aed +7 %, 5bd9 -11 %, 4a24 -6 %, 98ad -4 %); of the 18 without it
+    none was more than 3 % from the others of the same arm."""
+    f = d / 'log.txt'
+    try:
+        mt = f.stat().st_mtime
+    except OSError:
+        return None
+    hit = _WARN.get(str(d))
+    if hit and hit[0] == mt:
+        return hit[1]
+    w = None
+    try:
+        m = re.search(r'the phone placed it (\d+) mm from where the photos put it', f.read_text(errors='replace'))
+        if m and int(m.group(1)) > 100:
+            w = {'kind': 'tracking', 'shift_mm': int(m.group(1))}
+    except OSError:
+        pass
+    _WARN[str(d)] = (mt, w)
+    return w
+
+
+def _agreed(d, brief=False):
+    """result/agreed.json of a scan (None when there is none); brief: what the scan list shows."""
+    f = d / 'result' / 'agreed.json'
+    if not f.exists():
+        return None
+    try:
+        a = json.loads(f.read_text())
+    except ValueError:
+        return None
+    if brief:
+        return {'state': a['state'], 'scans': a['scans'], 'agreeing': a['agreeing'], 'want': a['want'],
+                'agrees': a['agrees'], 'factor': a['factor'],
+                'wrist_mm': a['girths'].get('wrist', {}).get('agreed_mm')}
+    return a
 
 
 @app.post('/api/scans/{sid}/files')
@@ -220,6 +313,13 @@ def start(sid: str, arm: str = Form('')):
     return {'ok': True}
 
 
+@app.post('/api/scans/{sid}/motion')
+async def upload_motion(sid: str, file: UploadFile = File(...)):
+    """The phone's raw accelerometer, gyroscope and tracked poses during the scan (gzip text, see MotionLog.kt)."""
+    (scan_dir(sid) / 'motion.csv.gz').write_bytes(await file.read())
+    return {'ok': True}
+
+
 @app.post('/api/log')
 def device_log(session: str = Form(...), text: str = Form(...)):
     """The phone's own log for one capture session (sent during and after a scan, also when it is discarded)."""
@@ -230,6 +330,22 @@ def device_log(session: str = Form(...), text: str = Form(...)):
     sd = DATA / 'scans' / name
     if sd.is_dir():
         (sd / 'device_log.txt').write_text(text[-600000:])
+    return {'ok': True}
+
+
+@app.post('/api/traces')
+async def upload_trace(file: UploadFile = File(...)):
+    """A scan session's recording from the app (app/lib/trace): what the phone's tracking and hand finder saw and
+    what the app did, frame by frame, for replaying the walk (app/test/replay). Kept in data/traces."""
+    name = re.sub(r'[^A-Za-z0-9_.-]', '_', file.filename or '')[:100]
+    if not name.endswith('.jsonl.gz'):
+        raise HTTPException(400, 'expected a .jsonl.gz recording')
+    data = await file.read()
+    if len(data) > 50_000_000:
+        raise HTTPException(413, 'recording too big')
+    d = DATA / 'traces'
+    d.mkdir(parents=True, exist_ok=True)
+    (d / name).write_bytes(data)
     return {'ok': True}
 
 
@@ -265,9 +381,15 @@ def list_scans():
     out = []
     for d in sorted((DATA / 'scans').iterdir(), reverse=True):
         try:
+            # scans never sent for processing (left or discarded on the phone) are not listed: only real results
+            # and the ones processing (one the phone finished whose start was lost is started by autostarter)
+            if not (d / 'status.json').exists():
+                continue
             meta = json.loads((d / 'meta.json').read_text())
-            st = json.loads((d / 'status.json').read_text()) if (d / 'status.json').exists() else {'stage': 'capturing'}
-            out.append({**meta, 'stage': st.get('stage'), 'progress': st.get('progress'), 'summary': st.get('summary')})
+            st = json.loads((d / 'status.json').read_text())
+            out.append({**meta, 'group': meta.get('group') or meta['id'], 'stage': st.get('stage'),
+                        'progress': st.get('progress'), 'summary': st.get('summary'), 'agreed': _agreed(d, brief=True),
+                        'warning': _size_warning(d) if st.get('stage') == 'done' else None})
         except Exception:
             continue
     return out
@@ -282,6 +404,9 @@ def get_scan(sid: str):
     m = d / 'result' / 'measurements.json'
     if m.exists():
         res['measurements'] = json.loads(m.read_text())
+    res['agreed'] = _agreed(d)
+    res['warning'] = _size_warning(d) if st.get('stage') == 'done' else None
+    res['group'] = meta.get('group') or sid
     cmp = []
     for c in sorted((d / 'compare').glob('compare_*.json')) if (d / 'compare').exists() else []:
         cmp.append({**json.loads(c.read_text()), 'key': c.stem[len('compare_'):]})
@@ -356,7 +481,14 @@ def rename_scan(sid: str, name: str = Form(...)):
 
 @app.delete('/api/scans/{sid}')
 def delete_scan(sid: str):
-    shutil.rmtree(scan_dir(sid))
+    d = scan_dir(sid)
+    try:
+        group = json.loads((d / 'meta.json').read_text()).get('group')
+    except (OSError, ValueError):
+        group = None
+    shutil.rmtree(d)
+    if group and group != sid:
+        _agree(group)  # the others of the same arm agree without it
     return {'ok': True}
 
 

@@ -21,7 +21,20 @@ class AppConfig {
   String get pose => _prefs.getString('pose') ?? 'upright';
   Future<void> setPose(String v) => _prefs.setString('pose', v);
 
+  /// The hand being scanned, 'left' or 'right' (the setup picture and the start point are drawn for it).
+  String? get hand => _prefs.getString('hand');
+  Future<void> setHand(String v) => _prefs.setString('hand', v);
+
   /// Scan a test object (e.g. a 3D-printed hand) instead of a person: the app follows the colour you tap.
+
+  /// Record each scan session for replay (lib/trace); on while the app is being tuned.
+  bool get trace => _prefs.getBool('trace') ?? true;
+  Future<void> setTrace(bool v) => _prefs.setBool('trace', v);
+
+  /// Test switch: the camera's focus held fixed during a scan instead of following the arm (softer photos; to see
+  /// whether the phone tracks its own movement, and so the model's size, more steadily that way).
+  bool get fixedFocus => _prefs.getBool('fixedFocus') ?? false;
+  Future<void> setFixedFocus(bool v) => _prefs.setBool('fixedFocus', v);
 
   bool get voice => _prefs.getBool('voice') ?? true;
   Future<void> setVoice(bool v) => _prefs.setBool('voice', v);

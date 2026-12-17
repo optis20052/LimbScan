@@ -206,6 +206,10 @@ def colorize(mesh, model_dir, image_dir, mask_dir=None, top_k=None, log=print):
     if m >= 2:
         L = np.full((m, n, 3), np.nan, np.float32)
         for k, (idx, col, wgt) in enumerate(views):
+            if wgt.size == 0:
+                # a photo that sees none of the model (placed off it, or the limb cut out of it) gives no colour
+                # ratio; it took the whole texture down (10 Nov, 4a24: 'index -1 is out of bounds')
+                continue
             good = (col.min(1) > 15) & (col.max(1) < 250) & (wgt >= np.percentile(wgt, 30))
             L[k, idx[good]] = np.log(col[good])
         seen_k = ~np.isnan(L[..., 0])
@@ -280,6 +284,15 @@ def colorize(mesh, model_dir, image_dir, mask_dir=None, top_k=None, log=print):
             col[new] = s_[new] / c_[new][:, None]
             known |= new
         out[~colored] = col[~colored]
+        # that spreading leaves flat blocks of colour with sharp edges where the fronts met (7 Nov, 8590, the thumb's
+        # palm side, 35 % of the vertices): a smooth surface across the gap, fixed to the seen skin around it
+        hole = np.where(~colored & known)[0]
+        if len(hole):
+            from scipy.sparse.linalg import splu
+            lap = sp.diags(np.asarray(A.sum(1)).ravel()).tocsr() - A
+            sides = np.where(colored)[0]
+            lu = splu((lap[hole][:, hole] + sp.identity(len(hole), format='csr') * 1e-6).tocsc())
+            out[hole] = lu.solve(np.asarray(-(lap[hole][:, sides] @ out[sides])) + 1e-6 * col[hole])
     # brighter than the format can hold (rebuilt highlights): the whole limb a little darker rather than each channel
     # cut at the top, which turns over-exposed skin yellow (red cut, green kept); then any remaining vertex scaled as
     # a whole, keeping its hue

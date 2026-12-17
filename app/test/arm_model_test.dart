@@ -254,7 +254,7 @@ void main() {
     expect(imagePoint(pose, k, 1080, 1920, [0.0, 0, 1]), isNull);
   });
 
-  group('ScanArc (walk around the hand, target dots)', () {
+  group('ScanArc (a walk round the hand from the palm, either way)', () {
     List<double> at(double az) => [0.3 * math.sin(az * math.pi / 180), 0, 0.3 * math.cos(az * math.pi / 180)];
     List<double> look(double az) => [-math.sin(az * math.pi / 180), 0, -math.cos(az * math.pi / 180)];
 
@@ -266,40 +266,99 @@ void main() {
       for (var i = 0; i <= n; i++) {
         final az = a0 + k * i;
         a.track(az % 360, t += 30);
-        if (a.wants(0) && !(blocked?.call(az) ?? false)) a.add(0, at(az), look(az));
+        if (a.wants(0) && !a.duplicate(at(az), look(az)) && !(blocked?.call(az) ?? false)) a.add(0, at(az), look(az));
       }
       return t;
     }
 
-    test('one good walk turns every dot green and completes, past 180 degrees without wrapping', () {
-      final a = ScanArc();
-      walk(a, 300, 300 + ScanArc.target + 5); // across 0 degrees
+    test('one walk from the palm turns every dot green, across 0 degrees', () {
+      final a = ScanArc()..origin = 300;
+      walk(a, 300, 300 + ScanArc.target + 5);
       expect(a.walkDir, 1);
-      expect(a.furthest, closeTo(ScanArc.target + 5, 1));
       expect(a.dotsDone, ScanArc.dots);
       expect(a.complete, isTrue);
-      expect(a.progress, 1);
+    });
+
+    test('the other way works the same', () {
+      final a = ScanArc()..origin = 90;
+      walk(a, 90, 90 - ScanArc.target - 5);
+      expect(a.walkDir, -1);
+      expect(a.complete, isTrue);
     });
 
     test('a dot passed without good photos stays open and sends the user back to it', () {
-      final a = ScanArc();
+      final a = ScanArc()..origin = 0;
       // no usable photo between 50 and 75 degrees: the dot at 60 is missed
-      var t = walk(a, 0, -120, blocked: (az) => az <= -50 && az >= -75);
-      expect(a.walkDir, -1);
+      final t = walk(a, 0, -120, blocked: (az) => az <= -50 && az >= -75);
       expect(a.dotDone(3), isFalse);
       expect(a.nextDot, 3);
       expect(a.mustGoBack, isTrue);
-      expect(a.complete, isFalse);
-      t = walk(a, -120, -60, t0: t); // back to the amber dot
+      expect(a.toNext, greaterThan(0)); // back: the azimuth grows again
+      walk(a, -120, -45, t0: t); // back through it until it is green
       expect(a.dotDone(3), isTrue);
       expect(a.mustGoBack, isFalse);
-      expect(a.furthest, closeTo(120, 1)); // going back never lowers how far the walk got
     });
 
-    test('walking either way from the start works the same', () {
-      final a = ScanArc();
-      walk(a, 90, 90 - ScanArc.target - 5);
+    test('a dot walked past with one good photo turns green', () {
+      final a = ScanArc()..origin = 0;
+      // only one usable photo near the dot at 60 (the hand mostly off the screen there)
+      var one = false;
+      walk(a, 0, -120, blocked: (az) {
+        if (az <= -50 && az >= -70) {
+          if (!one && az <= -60) {
+            one = true;
+            return false;
+          }
+          return true;
+        }
+        return false;
+      });
+      expect(a.dotCounts[3], 1);
+      expect(a.dotDone(3), isTrue);
+      expect(a.mustGoBack, isFalse);
+    });
+
+    test('the way set from the hand (from the thumb side toward the palm): only that way counts', () {
+      final a = ScanArc()..walkDir = -1;
+      var t = walk(a, 0, 25); // the wrong way first (over the head): only the start dot may get its photos
+      expect(a.dotDone(1), isFalse);
+      t = walk(a, 25, -ScanArc.target - 5, t0: t);
       expect(a.walkDir, -1);
+      expect(a.complete, isTrue);
+    });
+
+    test('dots fixed on the hand: started facing the palm, the thumb side first, then the whole walk', () {
+      // the palm faces 0, the thumb side +90: the first dot 65 toward the thumb, the walk toward the palm
+      final a = ScanArc()
+        ..origin = 65
+        ..walkDir = -1;
+      var t = walk(a, 0, 3); // standing at the palm: past the first three dots
+      expect(a.position, closeTo(62, 2));
+      expect(a.mustGoBack, isTrue);
+      expect(a.dotCounts[0], 0);
+      t = walk(a, 3, 72, t0: t); // to the first dot
+      t = walk(a, 72, 65 - ScanArc.target - 5, t0: t); // then the whole way, ending just before the head
+      expect(a.complete, isTrue);
+    });
+
+    test('the first dot first: walking the other way first turns nothing green', () {
+      final a = ScanArc()
+        ..origin = 65
+        ..walkDir = -1
+        ..startFirst = true;
+      var t = walk(a, 0, -150); // from the palm the other way, round the little finger
+      expect(a.dotsDone, 0);
+      expect(a.photos, 0);
+      t = walk(a, -150, 70, t0: t); // back across to the thumb side
+      expect(a.dotDone(0), isTrue);
+      walk(a, 70, 65 - ScanArc.target - 5, t0: t);
+      expect(a.complete, isTrue);
+    });
+
+    test('without a palm the walk starts where the phone is', () {
+      final a = ScanArc();
+      walk(a, 200, 200 - ScanArc.target - 5);
+      expect(a.origin, 200);
       expect(a.complete, isTrue);
     });
   });
@@ -332,10 +391,10 @@ void main() {
   group('walk dots', () {
     // the phone walks a circle of [radius] m round the hand at [speed] degrees a second, photos at most every [gap] s
     ({ScanArc arc, List<double?> greenAt, bool back}) walk(double radius, double speed, {double gap = 0.33}) {
-      final arc = ScanArc();
+      final arc = ScanArc()..origin = 0;
       final greenAt = List<double?>.filled(ScanArc.dots, null);
       var last = -10.0, back = false;
-      for (var t = 0.0; t < 40 && !arc.complete; t += 0.02) {
+      for (var t = 0.0; t < 70 && arc.nextDot != null; t += 0.02) {
         final az = speed * t, a = az * math.pi / 180;
         final pos = [radius * math.sin(a), 0.0, radius * math.cos(a)];
         final fwd = [-math.sin(a), 0.0, -math.cos(a)];
@@ -359,12 +418,89 @@ void main() {
         expect(r.back, isFalse);
         // degrees past the dot when it turned green: 8 with photos 3.5 cm apart at every dot (scan 0dc8)
         expect(r.greenAt.skip(1).map((g) => g!).reduce(math.max), lessThan(6));
-        expect(r.arc.photos, inInclusiveRange(43, 62));
+        expect(r.arc.photos, inInclusiveRange(ScanArc.perDot * ScanArc.dots - 1, 85));
       });
     }
 
+    test('a walk far too fast for the photos does not finish on one photo a dot', () {
+      final r = walk(0.38, 30);
+      expect(r.arc.complete, isFalse);
+    });
+
     test('a slower walk turns a dot green as the phone reaches it', () {
       expect(walk(0.38, 6).greenAt.skip(1).map((g) => g!).reduce(math.max), lessThan(3));
+    });
+  });
+
+  group('start view angle', () {
+    // a right hand, palm toward the phone, fingers up (camera axes: x right, y down, z away from the phone),
+    // turned [deg] about the vertical so the thumb side comes toward the phone
+    List<double> hand(double deg) {
+      final pts = List.generate(21, (_) => [0.0, -0.05, 0.0]);
+      pts[0] = [0, 0, 0];
+      pts[5] = [0.03, -0.08, 0];
+      pts[17] = [-0.03, -0.07, 0];
+      for (final k in [2, 3, 4]) {
+        pts[k] = [0.05, -0.03, -0.02]; // the thumb in front of the palm
+      }
+      final a = deg * math.pi / 180, c = math.cos(a), s_ = math.sin(a);
+      return [for (final p in pts) ...[p[0] * c + p[2] * s_, p[1], -p[0] * s_ + p[2] * c]];
+    }
+
+    test('0 facing the palm, +60 at the start (thumb nearest), negative from the little finger side', () {
+      expect(handViewAngle(hand(0)), closeTo(0, 3));
+      expect(handViewAngle(hand(60)), closeTo(60, 3));
+      expect(handViewAngle(hand(-50)), closeTo(-50, 3));
+    });
+  });
+
+  group('finger gaps', () {
+    // a flat hand (metres): knuckles 2 cm apart, fingers 8 cm long, each tip spread [spread] times the knuckle spacing
+    List<double> hand({double mr = 2.0, double others = 2.3}) {
+      final w = List.filled(63, 0.0);
+      void put(int i, double x, double y) {
+        w[3 * i] = x;
+        w[3 * i + 1] = y;
+      }
+
+      const xs = [-0.03, -0.01, 0.01, 0.03]; // index, middle, ring, little knuckles
+      final tipX = <double>[];
+      // middle and ring tips spread by mr, the other pairs by others, around the middle of the hand
+      tipX.add(-0.01 * mr - 0.02 * others);
+      tipX.add(-0.01 * mr);
+      tipX.add(0.01 * mr);
+      tipX.add(0.01 * mr + 0.02 * others);
+      for (var f = 0; f < 4; f++) {
+        final k = 5 + 4 * f;
+        put(k, xs[f], -0.09);
+        for (var j = 1; j <= 3; j++) {
+          put(k + j, xs[f] + (tipX[f] - xs[f]) * j / 3, -0.09 - 0.027 * j);
+        }
+      }
+      return w;
+    }
+
+    test('all gaps open: nothing to ask', () => expect(narrowGap(hand()), isNull));
+    test('middle and ring together: asked to spread them', () => expect(narrowGap(hand(mr: 1.3)), 'middle and ring'));
+    test('no hand measured: nothing to ask', () => expect(narrowGap(const []), isNull));
+  });
+
+  group('distance from the toward-and-back move', () {
+    test('a hand 0.36 m away found from how it grows, whatever its size on screen', () {
+      for (final size in [0.03, 0.08]) {
+        // the phone moves 0..12 cm toward it and back; the angle = size / distance, with a little noise
+        final s = <(double, double)>[];
+        for (var i = 0; i < 30; i++) {
+          final moved = 0.12 * (i < 15 ? i / 14 : (29 - i) / 14);
+          s.add((moved, size / (0.36 - moved) * (1 + 0.01 * math.sin(i * 1.7))));
+        }
+        expect(distanceFromApproach(s), closeTo(0.36, 0.01));
+      }
+    });
+
+    test('too little move: not measured', () {
+      final s = [for (var i = 0; i < 10; i++) (0.003 * i, 0.05 / (0.36 - 0.003 * i))];
+      expect(distanceFromApproach(s), isNull);
     });
   });
 }

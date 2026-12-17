@@ -68,6 +68,15 @@ def mask_agreement(views, points):
 
 MISS_SHARE = float(os.environ.get('LIMBSCAN_HULL_MISS_SHARE', '0.1'))
 MISS_MIN = int(os.environ.get('LIMBSCAN_HULL_MISS_MIN', '2'))
+CARVE_PROCS = int(os.environ.get('LIMBSCAN_CARVE_PROCS', str(min(24, os.cpu_count() or 1))))
+# carving rule around the fingertips: a hand drifts 3-6 mm during a scan, and with HAND_SHARE three slightly offset photos
+# bit a step out of a ring finger (7 Nov) and shaved the tips; no gap needs opening there
+TIP_SHARE = float(os.environ.get('LIMBSCAN_HULL_TIP_SHARE', '0'))
+TIP_R = float(os.environ.get('LIMBSCAN_HULL_TIP_R', '13'))
+# cut-outs widened by this many pixels before the real carve. The server ran with 2 (and LIMBSCAN_SHAPE_GROW_PX=1) from
+# 8 Nov; on the mold against its design (12 Nov) 0 is better: surface median 0.92 -> 0.73 mm, material in the finger
+# gaps 5.2 -> 3.3 ml, the webbed surface between the fingers gone. Girths come out 0.6-1.4 % smaller with 0.
+GROW_PX = int(os.environ.get('LIMBSCAN_HULL_GROW_PX', '0'))
 CREST_DEG = float(os.environ.get('LIMBSCAN_HULL_CREST_DEG', '12'))  # round off crests sharper than this (degrees; 1 Nov: thumb-web fold gone, 5 mold scans 95-98 %)
 FINE_MM = float(os.environ.get('LIMBSCAN_HULL_FINE_MM', '0.5'))  # >0: the hand carved on a grid this fine
 SEPARATE = os.environ.get('LIMBSCAN_HULL_SEPARATE', '0') == '1'  # fingers separated where the photos show it
@@ -80,12 +89,82 @@ ESCAPE = float(os.environ.get('LIMBSCAN_HULL_ESCAPE', '0.15'))  # >0: fill funne
 PIT_MM = float(os.environ.get('LIMBSCAN_HULL_PIT_MM', '0'))  # >0: fill pockets up to this size beyond the wrist
 CLOSE_MM = float(os.environ.get('LIMBSCAN_HULL_CLOSE_MM', '2.5'))
 OPEN_MM = float(os.environ.get('LIMBSCAN_HULL_OPEN_MM', '3'))  # remove bridges thinner than ~2x this beyond the wrist (31 Oct: renders of 4 mold scans cleaner, scores equal)
-HAND_SHARE = float(os.environ.get('LIMBSCAN_HULL_HAND_SHARE', '0.02'))  # carving rule beyond the wrist (finger gaps; 31 Oct: 16 printed-hand scans 93.6 -> 94.1 %, real arms unchanged)
+# carving rule beyond the wrist: the share of the photos seeing a point that may say "not hand" before it is removed.
+# 0.02 (31 Oct, tuned on the rigid printed hand: 93.6 -> 94.1 %) removes a point on two photos' word; a living finger
+# moves a millimetre or two during the walk and was shaved by it (12 Nov, 411e: the index finger 3-4 mm thinner in
+# girth than in two other scans of the same hand; at 0.12 it matches them). On the mold against its design 0.12 costs
+# little: surface median 0.73 -> 0.76 mm, material in the finger gaps 3.3 -> 4.0 ml.
+HAND_SHARE = float(os.environ.get('LIMBSCAN_HULL_HAND_SHARE', '0.12'))
+# leave out the photos whose fingers moved during the walk (handarm.fingers_moved)
+FINGERS_MOVED = os.environ.get('LIMBSCAN_HULL_FINGERS_MOVED', '1') == '1'
 SMOOTH = float(os.environ.get('LIMBSCAN_HULL_SMOOTH', '1.5'))
 VOXEL = float(os.environ.get('LIMBSCAN_HULL_VOXEL', '1.0'))
 # stereo in the hull's unpinned regions tore the palm on plain surfaces; the GPU shape step carves those hollows
 BLEND = os.environ.get('LIMBSCAN_HULL_BLEND', '0') == '1'
 CHECK = os.environ.get('LIMBSCAN_MASK_CHECK', '1') == '1'  # drop cut-outs that disagree with the others
+
+
+def _near_tips(X, tips):
+    """Which points X lie within TIP_R of a last finger joint. tips = (start, end) points (n, 3) of those joints."""
+    near = np.zeros(len(X), bool)
+    for a, b in zip(*tips):
+        d = b - a
+        t = np.clip((X - a) @ d / (d @ d), 0, 1)
+        near |= np.linalg.norm(X - a - t[:, None] * d, axis=1) < TIP_R
+    return near
+
+
+_CARVE = None  # what carve()'s workers read (set before they are forked)
+_BLOCK = 8192  # points worked on at a time in _carve_slab
+
+
+def _one_thread():
+    """In a carve() worker: the maths library on one thread (24 workers each with its own 28 threads fought over the
+    cores: the 1 mm grid took 19 s instead of a few)."""
+    try:
+        import threadpoolctl
+        threadpoolctl.threadpool_limits(1)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _carve_slab(i):
+    """One x-slab of carve()'s grid: which of its points are inside the limb (see carve)."""
+    xs, gyr, gzr, views, slits, miss_share, hand, min_views, shape = _CARVE
+    X = np.stack([np.full(gyr.size, xs[i], np.float32), gyr, gzr], 1)
+    seen = np.zeros(len(X), np.int16)
+    miss = np.zeros(len(X), np.int16)
+    slit_hit = np.zeros(len(X), bool)
+    for vi_, (R, t, cam, m) in enumerate(views):
+        Xc_all = X @ R.T + t
+        # the rest a few thousand points at a time: the same sums for every point, but the working arrays stay in the
+        # processor's cache (a whole slab's were 13 MB a photo: 24 workers were no faster than 6, 12 Nov)
+        for c0 in range(0, len(X), _BLOCK):
+            c = slice(c0, c0 + _BLOCK)
+            Xc = Xc_all[c]
+            front = Xc[:, 2] > 1.0
+            u, v = _project(cam, np.where(front[:, None], Xc, 1.0))
+            ui, vi = np.floor(u).astype(np.int64), np.floor(v).astype(np.int64)
+            inside = front & (ui >= 0) & (vi >= 0) & (ui < m.shape[1]) & (vi < m.shape[0])
+            seen[c] += inside
+            hit = np.zeros(len(Xc), bool)
+            hit[inside] = m[vi[inside], ui[inside]]
+            miss[c] += inside & ~hit
+            if slits is not None:
+                sh = np.zeros(len(Xc), bool)
+                sh[inside] = slits[vi_][vi[inside], ui[inside]]
+                slit_hit[c] |= sh
+    share = miss_share
+    if hand is not None:
+        share = np.where((X - hand[0]) @ hand[1] > 10.0, hand[2], miss_share)
+        if len(hand) > 3:
+            share = np.where(_near_tips(X, hand[3]), TIP_SHARE, share)
+    keep_v = (seen >= min_views) & (miss <= np.maximum(MISS_MIN, share * seen))
+    if slits is not None and hand is not None:
+        # a narrow slit of background inside the hand's outline (the gap between two fingers, seen straight
+        # through by one or two photos only): direct evidence, one photo is enough - beyond the wrist only
+        keep_v &= ~(slit_hit & ((X - hand[0]) @ hand[1] > 10.0))
+    return keep_v.reshape(shape)
 
 
 def carve(model_dir, mask_dir, lo, hi, voxel=1.0, min_views=6, miss_share=None, grow_px=2, points=None,
@@ -125,37 +204,54 @@ def carve(model_dir, mask_dir, lo, hi, voxel=1.0, min_views=6, miss_share=None, 
     zs = (lo[2] + voxel * np.arange(n[2])).astype(np.float32)
     occ = np.zeros(n, np.float32)
     gy, gz = np.meshgrid(ys, zs, indexing='ij')
-    for i, x in enumerate(xs):  # one slab at a time keeps memory small
-        X = np.stack([np.full(gy.size, x, np.float32), gy.ravel(), gz.ravel()], 1)
-        seen = np.zeros(len(X), np.int16)
-        miss = np.zeros(len(X), np.int16)
-        slit_hit = np.zeros(len(X), bool)
-        for vi_, (R, t, cam, m) in enumerate(views):
-            Xc = X @ R.T + t
-            front = Xc[:, 2] > 1.0
-            u, v = _project(cam, np.where(front[:, None], Xc, 1.0))
-            ui, vi = np.floor(u).astype(np.int64), np.floor(v).astype(np.int64)
-            inside = front & (ui >= 0) & (vi >= 0) & (ui < m.shape[1]) & (vi < m.shape[0])
-            seen += inside
-            hit = np.zeros(len(X), bool)
-            hit[inside] = m[vi[inside], ui[inside]]
-            miss += inside & ~hit
-            if slits is not None:
-                sh = np.zeros(len(X), bool)
-                sh[inside] = slits[vi_][vi[inside], ui[inside]]
-                slit_hit |= sh
-        share = miss_share
-        if hand is not None:
-            share = np.where((X - hand[0]) @ hand[1] > 10.0, hand[2], miss_share)
-        keep_v = (seen >= min_views) & (miss <= np.maximum(MISS_MIN, share * seen))
-        if slits is not None and hand is not None:
-            # a narrow slit of background inside the hand's outline (the gap between two fingers, seen straight
-            # through by one or two photos only): direct evidence, one photo is enough - beyond the wrist only
-            keep_v &= ~(slit_hit & ((X - hand[0]) @ hand[1] > 10.0))
-        occ[i] = keep_v.reshape(n[1], n[2])
+    # the slabs do not depend on each other: on all cores, in forked processes that share the photos' masks (12 Nov:
+    # one core took 59 s for the 1 mm grid and 27 s for the hand's 0.5 mm one, a quarter of the whole job; threads
+    # gave only 2x, the work holds the interpreter's lock). The result is the same array, bit for bit.
+    global _CARVE
+    _CARVE = (xs, gy.ravel(), gz.ravel(), views, slits, miss_share, hand, min_views, (n[1], n[2]))
+    if CARVE_PROCS > 1:
+        import multiprocessing as mp
+        with mp.get_context('fork').Pool(min(CARVE_PROCS, len(xs)), initializer=_one_thread) as pool:
+            for i, k in enumerate(pool.imap(_carve_slab, range(len(xs)), chunksize=4)):
+                occ[i] = k
+    else:
+        for i in range(len(xs)):
+            occ[i] = _carve_slab(i)
+    _CARVE = None
     log(f'[hull] {len(views)} outlines carved a {n[0]}x{n[1]}x{n[2]} grid at {voxel:g} mm: '
         f'{occ.sum() * voxel ** 3 / 1000:.0f} ml inside')
     return occ, lo, voxel, views, agreement
+
+
+def watertight(mesh):
+    """The largest piece, with the faces at edges shared by 3+ faces (where two parts of the limb nearly touch,
+    marching cubes joins them along an edge) cut out and the gaps closed: a closed surface the GPU step keeps closed.
+    8 Nov, e299: 2 such edges and 3 crumbs made the hull 'not watertight', the shape step's result was rejected and the
+    raw outline (ridges across the palm) was delivered."""
+    import trimesh
+    if mesh is None or mesh.is_watertight:
+        return mesh
+    parts = mesh.split(only_watertight=False)
+    if len(parts) > 1:
+        mesh = max(parts, key=lambda p: len(p.faces))
+    for _ in range(3):
+        e = mesh.edges_sorted
+        u, inv, c = np.unique(e, axis=0, return_inverse=True, return_counts=True)
+        bad = c[inv] > 2
+        if not bad.any():
+            break
+        faces = np.unique(mesh.edges_face[bad])
+        mesh.update_faces(~np.isin(np.arange(len(mesh.faces)), faces))
+        mesh.remove_unreferenced_vertices()
+        trimesh.repair.fill_holes(mesh)
+        parts = mesh.split(only_watertight=False)
+        if len(parts) > 1:
+            mesh = max(parts, key=lambda p: len(p.faces))
+    if not mesh.is_watertight:
+        trimesh.repair.fill_holes(mesh)
+    if mesh.volume < 0:
+        mesh.invert()
+    return mesh
 
 
 def surface(occ, origin, voxel, smooth=None):
@@ -181,6 +277,22 @@ def surface(occ, origin, voxel, smooth=None):
     return mesh
 
 
+_FUNNEL = None  # what fill_funnels()'s workers read (set before they are forked)
+
+
+def _funnel_blocked(d):
+    """For every candidate cell of fill_funnels: whether a straight line along d meets the hand within reach."""
+    idx, solid, nsteps, shape = _FUNNEL
+    blocked = np.zeros(len(idx), bool)
+    for st in range(1, nsteps + 1):
+        q = np.round(idx + d * st).astype(np.int64)
+        ins = ((q >= 0) & (q < shape)).all(1)
+        hit = np.zeros(len(idx), bool)
+        hit[ins] = solid[q[ins, 0], q[ins, 1], q[ins, 2]]
+        blocked |= hit
+    return blocked
+
+
 def fill_funnels(occ, origin, vx, hand, share, reach=14.0, near=5.0, log=print):
     """Funnel pits at the ends of finger gaps filled (1 Nov, user: a pit between index and middle finger, already in
     the outline model, open toward the gap so neither opening nor small-pocket filling reaches it). For every empty
@@ -196,10 +308,27 @@ def fill_funnels(occ, origin, vx, hand, share, reach=14.0, near=5.0, log=print):
     nsteps = int(reach / vx)
     shape = np.array(solid.shape)
     total = 0
+    # only cells beyond the wrist can be filled: the distance to the solid is worked out on the box that holds them
+    # (widened by `near`, so every distance up to `near` inside it is the same as on the whole grid) instead of on
+    # the whole forearm every round (1.7 s a round, 12 Nov)
+    cx = [np.arange(n, dtype=np.float32) * vx + np.float32(origin[k]) for k, n in enumerate(solid.shape)]
+    corner = [(cx[k] - hand[0][k]) * hand[1][k] for k in range(3)]
+    reach_ = corner[0][:, None, None] + corner[1][None, :, None] + corner[2][None, None, :] > 5.0  # (generous: 10 is the rule)
+    if not reach_.any():
+        log('[hull] 0 mm3 of funnel pits filled beyond the wrist')
+        return solid.astype(np.float32)
+    pad = int(np.ceil(near / vx)) + 2
+    box = []
+    for k in range(3):
+        on = np.flatnonzero(reach_.any(tuple(j for j in range(3) if j != k)))
+        box.append(slice(max(on[0] - pad, 0), min(on[-1] + pad + 1, solid.shape[k])))
+    box = tuple(box)
+    off = np.array([b.start for b in box])
+    del reach_
     for _ in range(4):
-        dist = ndimage.distance_transform_edt(~solid) * vx
-        cand = (~solid) & (dist <= near)
-        idx = np.argwhere(cand)
+        dist = ndimage.distance_transform_edt(~solid[box]) * vx
+        cand = (~solid[box]) & (dist <= near)
+        idx = np.argwhere(cand) + off
         if not len(idx):
             break
         P = idx.astype(np.float32) * vx + np.asarray(origin, np.float32)
@@ -208,15 +337,17 @@ def fill_funnels(occ, origin, vx, hand, share, reach=14.0, near=5.0, log=print):
         if not len(idx):
             break
         free = np.zeros(len(idx), np.int16)
-        for d in dirs:
-            blocked = np.zeros(len(idx), bool)
-            for st in range(1, nsteps + 1):
-                q = np.round(idx + d * st).astype(np.int64)
-                ins = ((q >= 0) & (q < shape)).all(1)
-                hit = np.zeros(len(idx), bool)
-                hit[ins] = solid[q[ins, 0], q[ins, 1], q[ins, 2]]
-                blocked |= hit
-            free += ~blocked
+        global _FUNNEL
+        _FUNNEL = (idx, solid, nsteps, shape)
+        if CARVE_PROCS > 1 and len(idx) > 20000:  # each direction in its own process (13 s on one core, 12 Nov)
+            import multiprocessing as mp
+            with mp.get_context('fork').Pool(min(CARVE_PROCS, len(dirs)), initializer=_one_thread) as pool:
+                for blocked in pool.imap(_funnel_blocked, dirs):
+                    free += ~blocked
+        else:
+            for d in dirs:
+                free += ~_funnel_blocked(d)
+        _FUNNEL = None
         fill = idx[free < share * len(dirs)]
         if not len(fill):
             break
@@ -310,19 +441,77 @@ def separate_fingers(occ, origin, voxel, zone, model_dir, web_mm=None, margin=0.
     return out
 
 
-def surface_mixed(occ, origin, voxel, zone, smooth_out, smooth_in):
-    """surface() with less smoothing inside `zone` (voxels): the hand keeps its narrow finger gaps, the forearm stays
-    as smooth as before."""
-    import trimesh
+def _fill_holes(x):
+    """scipy.ndimage.binary_fill_holes(x), faster: the empty cells that cannot be reached from outside the array through
+    empty cells (face to face) are filled. scipy spreads "outside" inward one layer at a time (5 s on a 0.5 mm hand
+    grid, twice per scan); here the empty space is labelled once and the pieces touching the array's border are the
+    outside."""
     from scipy import ndimage
-    from skimage import measure
+    lab, k = ndimage.label(~x)
+    if k == 0:
+        return x.copy()
+    outside = np.zeros(k + 1, bool)
+    for face in (lab[0], lab[-1], lab[:, 0], lab[:, -1], lab[:, :, 0], lab[:, :, -1]):
+        outside[np.unique(face)] = True
+    outside[0] = True  # (label 0 is x itself)
+    return x | ~outside[lab]
+
+
+def _main_solid(occ):
+    """The largest connected piece of occ with its inner holes filled (bool), or None when occ is empty."""
+    from scipy import ndimage
     lab, k = ndimage.label(occ)
     if k == 0:
         return None
     big = np.argmax(np.bincount(lab.ravel())[1:]) + 1
-    solid = np.pad(ndimage.binary_fill_holes(lab == big).astype(np.float32), 2)
-    z = ndimage.gaussian_filter(np.pad(zone, 2).astype(np.float32), smooth_out)  # soft seam
-    f = (1 - z) * ndimage.gaussian_filter(solid, smooth_out) + z * ndimage.gaussian_filter(solid, smooth_in)
+    return _fill_holes(lab == big)
+
+
+def _gauss(a, sigma, threads=None):
+    """scipy.ndimage.gaussian_filter(a, sigma) for a 3D float array, on several cores. scipy filters along one axis
+    after the other, each line of the array on its own; here the lines are shared out between threads (the array cut
+    into slabs across another axis), so every line gets the same sums and the result is the same array. One core took
+    3.7 s for a 0.5 mm hand grid, six times a scan (12 Nov)."""
+    from concurrent.futures import ThreadPoolExecutor
+    from scipy import ndimage
+    threads = threads or CARVE_PROCS
+    if threads <= 1 or a.ndim != 3 or a.size < 4e6:
+        return ndimage.gaussian_filter(a, sigma)
+    src = a
+    with ThreadPoolExecutor(threads) as ex:
+        for axis in range(3):
+            dst = np.empty(a.shape, a.dtype)
+            cut = 1 if axis == 0 else 0  # the slabs lie across an axis that is not being filtered
+            edges = np.linspace(0, a.shape[cut], min(threads, a.shape[cut]) + 1).astype(int)
+
+            def part(k, src=src, dst=dst, axis=axis, cut=cut, edges=edges):
+                sl = [slice(None)] * 3
+                sl[cut] = slice(edges[k], edges[k + 1])
+                ndimage.gaussian_filter1d(src[tuple(sl)], sigma, axis=axis, output=dst[tuple(sl)])
+
+            list(ex.map(part, range(len(edges) - 1)))
+            src = dst
+    return src
+
+
+def _smooth3(zone, solid, smooth_out, smooth_in):
+    """(zone smoothed by smooth_out, solid smoothed by smooth_out, solid smoothed by smooth_in): the three Gaussian
+    filters of the mixed surface, run side by side (the same calls as one after the other: the same arrays)."""
+    return [_gauss(zone, smooth_out), _gauss(solid, smooth_out), _gauss(solid, smooth_in)]
+
+
+def surface_mixed(occ, origin, voxel, zone, smooth_out, smooth_in, main=None):
+    """surface() with less smoothing inside `zone` (voxels): the hand keeps its narrow finger gaps, the forearm stays
+    as smooth as before. main: _main_solid(occ) when the caller already has it."""
+    import trimesh
+    from skimage import measure
+    if main is None:
+        main = _main_solid(occ)
+    if main is None:
+        return None
+    solid = np.pad(main.astype(np.float32), 2)
+    z, g_out, g_in = _smooth3(np.pad(zone, 2).astype(np.float32), solid, smooth_out, smooth_in)  # z: soft seam
+    f = (1 - z) * g_out + z * g_in
     v, faces, _, _ = measure.marching_cubes(f, 0.5)
     v = (v - 2) * voxel + np.asarray(origin)
     mesh = trimesh.Trimesh(v, faces[:, ::-1], process=True)
@@ -485,26 +674,37 @@ def trimesh_sample(mesh, n):
     return trimesh.sample.sample_surface(mesh, n, seed=0)[:2]
 
 
+def _solid_points(occ, origin, voxel):
+    idx = np.argwhere(occ > 0.5)
+    if len(idx) > 400000:
+        idx = idx[np.random.default_rng(0).choice(len(idx), 400000, replace=False)]
+    return np.asarray(origin, np.float32) + idx.astype(np.float32) * voxel
+
+
+def _footprint(P, voxel, view):
+    """The solid's points P as a filled area in one photo."""
+    R, t, cam, m = view
+    Xc = P @ R.T + t
+    front = Xc[:, 2] > 1.0
+    u, v = _project(cam, np.where(front[:, None], Xc, 1.0))
+    ui, vi = np.floor(u).astype(np.int64), np.floor(v).astype(np.int64)
+    ins = front & (ui >= 0) & (vi >= 0) & (ui < m.shape[1]) & (vi < m.shape[0])
+    f = np.zeros(m.shape, np.uint8)
+    f[vi[ins], ui[ins]] = 1
+    px = max(2, int(np.ceil(voxel * float(np.asarray(cam.params)[0]) / max(1.0, np.median(Xc[front, 2])))))
+    return cv2.morphologyEx(f, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * px + 1, 2 * px + 1)))
+
+
 def mask_consistency(occ, origin, voxel, views, log=print):
     """Per photo, how its cut-out disagrees with the solid all photos agree on: 'bite' = share of that solid's
     footprint the mask leaves out (a cut-out biting into a finger or the palm: a dark or backlit photo, a skin-coloured
     background), 'spill' = share of the mask outside the footprint (the cut-out ran onto the stand or the room).
     Per-view (n, 2) array."""
-    idx = np.argwhere(occ > 0.5)
-    if len(idx) > 400000:
-        idx = idx[np.random.default_rng(0).choice(len(idx), 400000, replace=False)]
-    P = (np.asarray(origin, np.float32) + idx.astype(np.float32) * voxel)
+    P = _solid_points(occ, origin, voxel)
     out = []
-    for R, t, cam, m in views:
-        Xc = P @ R.T + t
-        front = Xc[:, 2] > 1.0
-        u, v = _project(cam, np.where(front[:, None], Xc, 1.0))
-        ui, vi = np.floor(u).astype(np.int64), np.floor(v).astype(np.int64)
-        ins = front & (ui >= 0) & (vi >= 0) & (ui < m.shape[1]) & (vi < m.shape[0])
-        f = np.zeros(m.shape, np.uint8)
-        f[vi[ins], ui[ins]] = 1
-        px = max(2, int(np.ceil(voxel * float(np.asarray(cam.params)[0]) / max(1.0, np.median(Xc[front, 2])))))
-        f = cv2.morphologyEx(f, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * px + 1, 2 * px + 1)))
+    for view in views:
+        m = view[3]
+        f = _footprint(P, voxel, view)
         core = cv2.erode(f, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))) > 0
         wide = cv2.dilate(f, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (17, 17))) > 0
         bite = float((core & ~m).sum()) / max(1, core.sum())
@@ -556,6 +756,40 @@ def limb_hull(model_dir, mask_dir, stereo_surface, stereo_closed, voxel=None, lo
             miss = np.array([(cov.get(n) is not None and cov[n] < 0.85) for n in names0])
             if len(miss) == len(bad):
                 bad |= miss
+        if tracked and bad.any():
+            # a cut-out that ran onto something else (bare skin up to the chest, 6 Nov: 18 of 53 photos, the whole palm
+            # side) is still a good photo: what the other photos do not agree on is trimmed off instead of losing it.
+            # Only when it also holds what they do agree on: a photo that misses that is really wrong
+            import pycolmap
+            order = [im.name for im in pycolmap.Reconstruction(str(model_dir)).images.values()
+                     if (Path(mask_dir) / (Path(im.name).stem + '.png')).exists()]
+            P = _solid_points(occ0, origin0, vx0)
+            trim = np.where(bad & (b <= max(0.03, 3 * np.median(b))))[0]
+            for i in trim:
+                wide = cv2.dilate(_footprint(P, vx0, views0[i]), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (17, 17))) > 0
+                cv2.imwrite(str(Path(mask_dir) / (Path(order[i]).stem + '.png')),
+                            (views0[i][3] & wide).astype(np.uint8) * 255)
+            bad[trim] = False
+            if len(trim):
+                log(f'[hull] {len(trim)} cut-outs ran past the limb: trimmed to what the other photos agree on')
+        # photos in which the fingers sat elsewhere (they moved during the walk): left out, they shave the fingers thin
+        # and pointed (scan 4cbe, 10 Nov: the last 10 photos 5 mm off, a false little finger)
+        if FINGERS_MOVED:
+            lmf = Path(model_dir).parent.parent / 'hand_landmarks.json'
+            if lmf.exists():
+                import json
+                import pycolmap
+                from .handarm import fingers_moved
+                try:
+                    moved = fingers_moved(model_dir, json.loads(lmf.read_text()), log=log)
+                except Exception as e:  # noqa: BLE001
+                    log(f'[hull] fingers moved: check failed ({e})')
+                    moved = set()
+                if moved:
+                    names_m = [im.name for im in pycolmap.Reconstruction(str(model_dir)).images.values()
+                               if (Path(mask_dir) / (Path(im.name).stem + '.png')).exists()]
+                    if len(names_m) == len(bad):
+                        bad |= np.array([n in moved for n in names_m])
         if bad.sum() <= len(bs) - 12:
             keep = ~bad
             # the same photos are left out of the GPU shape step (irprep reads this list)
@@ -584,7 +818,15 @@ def limb_hull(model_dir, mask_dir, stereo_surface, stereo_closed, voxel=None, lo
                 W = np.asarray(arm['wrist'], float)
                 u = np.asarray(arm['b'], float) - W
                 hand = (W.astype(np.float32), (u / np.linalg.norm(u)).astype(np.float32), HAND_SHARE)
-    occ, origin, vx, views, agreement = carve(model_dir, mask_dir, lo, hi, voxel=voxel, grow_px=0, points=stereo_surface.vertices,
+                if TIP_SHARE > 0:
+                    from .handarm import landmarks_in_model
+                    L = landmarks_in_model(model_dir, json.loads(lmf.read_text()))
+                    seg = [(L[i], L[j]) for i, j in ((3, 4), (7, 8), (11, 12), (15, 16), (19, 20)) if i in L and j in L]
+                    if seg:  # (past the landmark to the end of the finger; a missing finger has no landmark and no zone)
+                        a = np.array([p for p, _ in seg], np.float32)
+                        b = np.array([q + 12.0 * (q - p) / np.linalg.norm(q - p) for p, q in seg], np.float32)
+                        hand += ((a, b),)
+    occ, origin, vx, views, agreement = carve(model_dir, mask_dir, lo, hi, voxel=voxel, grow_px=GROW_PX, points=stereo_surface.vertices,
                                    log=log, keep=keep, hand=hand)
     if len(views) < 12:
         log(f'[hull] only {len(views)} usable outlines: keeping the stereo surface')
@@ -641,7 +883,7 @@ def limb_hull(model_dir, mask_dir, stereo_surface, stereo_closed, voxel=None, lo
         hb = P[(P - hand[0]) @ hand[1] > FINE_FROM - 5.0]
         if len(hb):
             lo_h, hi_h = hb.min(0) - 3.0, hb.max(0) + 3.0
-            occ_h, org_h, _, _, _ = carve(model_dir, mask_dir, lo_h, hi_h, voxel=fv, grow_px=0, log=log, keep=keep,
+            occ_h, org_h, _, _, _ = carve(model_dir, mask_dir, lo_h, hi_h, voxel=fv, grow_px=GROW_PX, log=log, keep=keep,
                                           hand=hand)
             i0 = np.round((org_h - np.asarray(origin)) / fv).astype(int)
             sl = tuple(slice(max(0, a), min(up.shape[d], a + occ_h.shape[d])) for d, a in enumerate(i0))
@@ -654,7 +896,33 @@ def limb_hull(model_dir, mask_dir, stereo_surface, stereo_closed, voxel=None, lo
             hand_zone[sl] = beyond_h[sub]
             if SEPARATE:
                 up = separate_fingers(up, np.asarray(origin, float), fv, hand_zone, model_dir, log=log)
-            mesh = surface_mixed(up, origin, fv, hand_zone, SMOOTH * r, FINE_SMOOTH)
+            main_up = _main_solid(up)  # (also what the 1 mm sampling below starts from)
+
+            def sampled():
+                """The fine grid's surface sampled at twice its cell: what is used when the decimated one has a hole."""
+                import trimesh
+                from skimage import measure
+                # padded by more than the smoothing reaches: 2 voxels left the surface open where the limb meets
+                # the box (the forearm's cut end), so it was never watertight and the shape step's result was
+                # rejected - 8 Nov, e299 came out as the raw outline, ridges across the palm
+                pad = int(np.ceil(3 * SMOOTH * r)) + 2
+                solid = np.pad(main_up.astype(np.float32), pad)
+                z, g_out, g_in = _smooth3(np.pad(hand_zone, pad).astype(np.float32), solid, SMOOTH * r, FINE_SMOOTH)
+                f = (1 - z) * g_out + z * g_in
+                v, fc, _, _ = measure.marching_cubes(f, 0.5, step_size=2)
+                ms = trimesh.Trimesh((v - pad) * fv + np.asarray(origin), fc[:, ::-1], process=True)
+                if ms.volume < 0:
+                    ms.invert()
+                if CREST_DEG > 0:
+                    ms = round_crests(ms, CREST_DEG)
+                return ms
+
+            # worked out alongside the decimated surface, not after it has failed: it is the one used in 25 scans of 27
+            # (12 Nov), and waiting for the failure first cost ~12 s a scan
+            from concurrent.futures import ThreadPoolExecutor
+            spare_pool = ThreadPoolExecutor(1)
+            spare = spare_pool.submit(sampled) if main_up is not None else None
+            mesh = surface_mixed(up, origin, fv, hand_zone, SMOOTH * r, FINE_SMOOTH, main=main_up)
             if mesh is not None and len(mesh.faces) > FINE_FACES:
                 # the same density as before where it matters for the GPU step (it moves a 0.5 mm mesh 4x slower and
                 # left the palm full): quadric decimation keeps the narrow gaps, the forearm gets coarse triangles
@@ -673,27 +941,17 @@ def limb_hull(model_dir, mask_dir, stereo_surface, stereo_closed, voxel=None, lo
                 else:
                     # (decimation can leave a hole; a hole in the outline model makes the GPU step's result
                     # non-watertight and rejected - 1 Nov, a real hand showed the raw outline with a hole in the palm)
-                    from skimage import measure
-                    from scipy import ndimage
-                    lab, _ = ndimage.label(up)
-                    big = np.argmax(np.bincount(lab.ravel())[1:]) + 1
-                    solid = np.pad(ndimage.binary_fill_holes(lab == big).astype(np.float32), 2)
-                    z = ndimage.gaussian_filter(np.pad(hand_zone, 2).astype(np.float32), SMOOTH * r)
-                    f = (1 - z) * ndimage.gaussian_filter(solid, SMOOTH * r) + z * ndimage.gaussian_filter(solid, FINE_SMOOTH)
-                    v, fc, _, _ = measure.marching_cubes(f, 0.5, step_size=2)
-                    mesh = trimesh.Trimesh((v - 2) * fv + np.asarray(origin), fc[:, ::-1], process=True)
-                    if mesh.volume < 0:
-                        mesh.invert()
-                    if CREST_DEG > 0:
-                        mesh = round_crests(mesh, CREST_DEG)
+                    mesh = spare.result()
                     log(f'[hull] decimation left holes: fine surface sampled at {2 * fv:g} mm instead '
                         f'(watertight {mesh.is_watertight})')
+            spare_pool.shutdown(wait=False)
         else:
             mesh = surface(occ, origin, vx)
     else:
         mesh = surface(occ, origin, vx)
     if mesh is None:
         return None
+    mesh = watertight(mesh)
     if BLEND:
         mesh = blend(mesh, silhouette_support(mesh, views), stereo_closed, log=log)
     # agreement check: the stereo surface lies on or just inside the result nearly everywhere

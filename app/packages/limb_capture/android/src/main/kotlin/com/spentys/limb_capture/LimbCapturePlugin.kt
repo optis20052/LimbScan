@@ -60,10 +60,28 @@ class LimbCapturePlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activi
                     result.error("install_failed", e.message, null)
                 }
             }
+            "deviceModel" -> result.success(android.os.Build.MODEL)
+            "motionStart" -> {
+                val path = call.argument<String>("path") ?: return result.error("args", "path missing", null)
+                val a = activity ?: return result.error("no_activity", "no activity", null)
+                views.motion?.stop()
+                views.motion = MotionLog(a, java.io.File(path))
+                result.success(null)
+            }
+            "motionStop" -> {
+                val m = views.motion
+                views.motion = null
+                result.success(m?.stop())
+            }
             "capture" -> {
                 val dir = call.argument<String>("dir") ?: return result.error("args", "dir missing", null)
                 val view = views.active ?: return result.error("no_view", "AR view not running", null)
                 view.requestCapture(dir, result)
+            }
+            "previewFrame" -> {
+                val dir = call.argument<String>("dir") ?: return result.error("args", "dir missing", null)
+                val view = views.active ?: return result.error("no_view", "AR view not running", null)
+                view.requestCapture(dir, result, call.argument<Int>("maxSide") ?: 640)
             }
             "hitTest" -> {
                 val view = views.active ?: return result.success(null)
@@ -122,6 +140,7 @@ class LimbCapturePlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activi
 
 /** Keeps track of the running AR view and forwards its pose events to Flutter. */
 class ArViewRegistry {
+    @Volatile var motion: MotionLog? = null
     @Volatile var active: ArCaptureView? = null
     @Volatile var sink: EventChannel.EventSink? = null
     val poseStream = object : EventChannel.StreamHandler {

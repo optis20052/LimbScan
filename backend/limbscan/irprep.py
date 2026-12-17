@@ -10,6 +10,10 @@ import cv2
 import numpy as np
 
 
+GROW_PX = int(__import__('os').environ.get('LIMBSCAN_SHAPE_GROW_PX',
+                                           __import__('os').environ.get('LIMBSCAN_HULL_GROW_PX', '0')))
+
+
 def prepare(scan, out, start=None, margin=48, model=None):
     import pycolmap
     import trimesh
@@ -28,6 +32,10 @@ def prepare(scan, out, start=None, margin=48, model=None):
         nrm = cv2.imread(str(scan / 'moge' / (Path(im.name).stem + '.png')))  # MoGe-2 normals, when computed
         if img is None or m is None:
             continue
+        if GROW_PX:  # widened like the outline carving's (hull.GROW_PX): the cut-outs sit a pixel or two inside the
+            # skin's edge, and the refinement pulled the surface back to them: fingers 3 % fat in the hull came out
+            # 5-9 % thin (9 Nov)
+            m = cv2.dilate(m, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * GROW_PX + 1, 2 * GROW_PX + 1)))
         cam = rec.cameras[im.camera_id]
         p = np.asarray(cam.params, float)
         K = np.array([[p[0], 0, p[2]], [0, p[1], p[3]], [0, 0, 1.0]])

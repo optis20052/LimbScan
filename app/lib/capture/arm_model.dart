@@ -374,49 +374,127 @@ class ScanRings {
   }
 }
 
-/// The scan as one walk around the hand (person seated, elbow on the table, hand up), from where the scan starts
-/// (the first dot) round the front to the other side: [dots] target points every [dotStep] degrees. A dot is done
-/// (green) only when [perDot] good photos were taken from within [dotStep]/2 of it; a dot passed without them stays
-/// open and the user is sent back to it. Done when every dot is done. Photos are taken every [spacing] degrees the
-/// phone moves (or [lift] degrees of height change), only when the whole hand is on screen and sharp.
+/// The scan as one walk round the hand, like MyFit's (its capture of 27 Oct: the hand raised above the head, the
+/// phone at hand height about 45 cm away, 300 degrees round, passing above the head): from facing the palm, either
+/// way round, [dots] target points every [dotStep] degrees. A dot is done (green) only when [perDot] good photos were
+/// taken from within [dotStep]/2 of it; a dot passed without them stays open and the user is sent back to it. Done
+/// when every dot is done. Photos every [spacing] degrees the phone moves (or [lift] degrees of height change), only
+/// when the whole hand is on screen and sharp.
+///
+/// (280 degrees: the coverage model sees all of the arm from any start, 200 degrees left the side next to the
+/// patient unseen. 10 Nov: the hand beside the head blocked that side and sent the user into the patient; above the
+/// head nothing is beside it.)
 class ScanArc {
   static const spacing = 2.5, lift = 12.0;
-  static const dotStep = 20.0, dots = 11, perDot = 4; // 0..200 degrees; 44+ photos (22 were too few for the model)
-  static const target = dotStep * (dots - 1), maxPhotos = 100;
+  // 0..300 degrees, 48+ photos at the dots and more between, MyFit's walk: from the thumb side (the start view) across
+  // the palm, round the little finger and the back to just before the head; over the head is all that is left out.
+  // 3 a dot: at ~1 photo a second, 4 made the dots trail the user's walk (10 Nov, ef3d). The end is where the 240
+  // walk ended (reached at ~250, 10 Nov 12:36); the 60 degrees added at the start are in front, where it is easy,
+  // and they photograph the thumb side (the 240 walk from the palm: the thumb +4.9 mm, 112c)
+  static const dotStep = 20.0, dots = 16, perDot = 3;
+  static const target = dotStep * (dots - 1), maxPhotos = 140;
 
   final List<Shot> shots = [];
   final List<double> _shotPositions = [];
 
+  /// Where each photo was taken on the walk (degrees from the start), in order: drawn as ticks on the ring.
+  List<double> get shotPositions => List.unmodifiable(_shotPositions);
+
+  /// Most degrees allowed between neighbouring photos. A 17-degree hole after the first photos (taken fast, four
+  /// refused as blurred) cut those photos off from the rest of the model and the size came out 10 % off (10 Nov
+  /// 22:43); holes up to 13.5 degrees joined in another scan (7153, within 1-3 mm of the tape).
+  static const maxGap = 14.0;
+
+  /// A hole the phone has stayed in this long without getting a photo is let go (the hand off screen there, the
+  /// photos blurred): the walk never gets stuck on it.
+  static const gapPatienceMs = 8000;
+  final Set<int> _skippedGaps = {};
+  int? _inGapSince;
+
   double? _last; // last azimuth seen (degrees)
   int _lastT = 0;
-  double _u = 0; // unwrapped azimuth change since the start (degrees, signed)
+  double _u = 0; // unwrapped azimuth from [origin] (degrees, signed)
   int? walkDir; // +1 / -1 once the phone has gone 15 degrees one way; fixed after that
   double furthest = 0; // furthest point of the walk so far (degrees)
   double? _shotPos, _shotEl; // where the last photo was taken
 
   static double diff(double a, double b) => (((a - b) % 360) + 540) % 360 - 180;
 
+  /// The azimuth facing the palm straight on (set before the walk starts; else the first one seen): the first dot.
+  double? origin;
+
+  /// The first dot (the thumb side) must be done before any other gets photos: the walk goes from it one way to the
+  /// end, never round to it from the other side over the head (10 Nov 16:43: started at the palm, the user walked the
+  /// other way while the dots still turned green, and had to pass the face to reach the first dots at the end).
+  bool startFirst = false;
+
   /// Where the phone is on the walk now (degrees from the start, in the walking direction).
   double get position => walkDir == null ? _u.abs() : walkDir! * _u;
+
+  /// Degrees from facing the palm (signed: + is the way the azimuth grows).
+  double get fromCentre => diff(_u, 0);
+
+  /// Kept for the screens: nowhere round the hand is out of bounds (the hand is above the head).
+  bool get outside => false;
 
   /// Follow the phone round the hand: call with its azimuth (looking at the hand) whenever the hand is in view.
   /// [t] in ms. Small steps between samples are added up (no wrap at 180 degrees); after the hand was out of view the
   /// whole change counts.
   void track(double az, int t) {
     final last = _last;
+    origin ??= az;
     if (last != null) {
-      var d = diff(az, last);
-      if (t - _lastT < 500) d = d.clamp(-15.0, 15.0);
+      final d = diff(az, last);
+      // the phone's real place round the hand: a quick step counts in full; only a jump no one can walk (a tracking
+      // glitch) is skipped
+      if (t - _lastT < 300 && d.abs() > 45) return;
       _u += d;
+    } else {
+      _u = diff(az, origin!);
     }
     _last = az;
     _lastT = t;
     if (walkDir == null && _u.abs() >= 15) walkDir = _u > 0 ? 1 : -1;
     furthest = math.max(furthest, position);
+    // a hole the phone is in but cannot fill
+    final g = gap;
+    if (g != null && position > g.$1 && position < g.$2) {
+      _inGapSince ??= t;
+      if (t - _inGapSince! > gapPatienceMs) {
+        _skippedGaps.add(g.$1.round());
+        _inGapSince = null;
+      }
+    } else {
+      _inGapSince = null;
+    }
+  }
+
+  /// The first hole in the photos the phone has already passed (from, to: the photos either side, degrees on the
+  /// walk), or null.
+  (double, double)? get gap {
+    final ps = [
+      for (final p in _shotPositions)
+        if (p >= -dotStep / 2 && p <= target + dotStep / 2) p,
+    ]..sort();
+    for (var i = 0; i + 1 < ps.length; i++) {
+      final a = ps[i], b = ps[i + 1];
+      if (b - a > maxGap && b <= furthest + 0.5 && !_skippedGaps.contains(a.round())) return (a, b);
+    }
+    return null;
+  }
+
+  /// The phone is outside the hole: +1 to go on (the hole is ahead), -1 to go back, null when in it or none.
+  int? get gapWay {
+    final g = gap;
+    if (g == null) return null;
+    if (position >= g.$2) return -1;
+    if (position <= g.$1) return 1;
+    return null;
   }
 
   /// The dot a position belongs to, or null outside the walk.
   static int? dotAt(double pos) {
+    if (pos.isNaN) return null;
     final k = (pos / dotStep).round();
     return k < 0 || k >= dots ? null : k;
   }
@@ -434,42 +512,73 @@ class ScanArc {
     return c;
   }
 
-  bool dotDone(int k) => dotCounts[k] >= need(k);
+  /// A dot is green with its photos, or once the phone has walked past it with at least one good photo there: the
+  /// dots each side cover the rest (10 Nov: behind the head the raised hand went off the top of the screen, photos
+  /// were refused and the last dots stayed amber though the user had walked them).
+  ///
+  /// Only while the walk so far still has its photos on average (3 a dot, 3 short at most): a walk too fast for the
+  /// photos (a simulated 30 degrees a second gave 29) does not pass on one photo a dot; it is asked to go back.
+  bool dotDone(int k) {
+    final c = dotCounts;
+    if (c[k] >= need(k)) return true;
+    if (c[k] < 1 || furthest < k * dotStep + dotStep / 2) return false;
+    var sum = 0;
+    for (var i = 0; i <= k; i++) {
+      sum += c[i];
+    }
+    return sum >= perDot * (k + 1) - 3;
+  }
 
   /// The first dot still open (the one to go to), or null when all are done.
   int? get nextDot {
-    final c = dotCounts;
     for (var k = 0; k < dots; k++) {
-      if (c[k] < need(k)) return k;
+      if (!dotDone(k)) return k;
     }
     return null;
+  }
+
+  /// Degrees of azimuth to the next dot (signed: + is the way the azimuth grows), or null before the walk has a way
+  /// or when all are done.
+  double? get toNext {
+    final k = nextDot, w = walkDir;
+    return k == null || w == null ? null : w * (k * dotStep - position);
   }
 
   /// The phone has walked past an open dot: it must go back.
   bool get mustGoBack {
     final k = nextDot;
-    return k != null && position > k * dotStep + 1.5 * dotStep; // well past it, not just stepping beyond it
+    return walkDir != null && k != null && position > k * dotStep + 1.5 * dotStep;
   }
+
+  // before the walk has a way (the first 15 degrees): photos count by how far the phone is from the start
+  double get _dotPos => position;
 
   /// A photo here adds a view: the phone moved [spacing] degrees round the hand or [lift] degrees up or down since
   /// the last one; at an open dot, a photo whenever it still needs one.
   bool wants(double el) {
     if (photos >= maxPhotos) return false;
-    final k = dotAt(position);
+    // in a hole: a photo here whenever the phone has moved on a little
+    final g = gap;
+    if (g != null && position > g.$1 + 1 && position < g.$2 - 1 && (_shotPos == null || (position - _shotPos!).abs() >= 1.0)) {
+      return true;
+    }
+    if (startFirst && !dotDone(0) && dotAt(position) != 0) return false;
+    final k = dotAt(_dotPos);
     if (k != null && !dotDone(k) && (_shotPos == null || (position - _shotPos!).abs() >= 1.0)) return true;
     return _shotPos == null || (position - _shotPos!).abs() >= spacing || (el - _shotEl!).abs() >= lift;
   }
 
   /// A photo here repeats one already taken. Closer photos are allowed at an open dot: 3.5 cm apart, under 4 fit in a
-  /// dot at 38 cm (scan 0dc8), so each turned green 8 degrees past it and any dot left one short meant walking back.
+  /// dot at 38 cm (scan 0dc8).
   bool duplicate(Vec3 pos, Vec3 fwd) {
-    final k = dotAt(position);
-    return isDuplicate(shots, pos, fwd, minMove: k != null && !dotDone(k) ? 0.02 : 0.035);
+    final k = dotAt(_dotPos);
+    final open = k != null && !dotDone(k);
+    return isDuplicate(shots, pos, fwd, minMove: open ? (k == 0 ? 0.012 : 0.02) : 0.035);
   }
 
   void add(double el, Vec3 pos, Vec3 fwd) {
     shots.add(Shot(pos, fwd, 0));
-    _shotPositions.add(position);
+    _shotPositions.add(_dotPos);
     _shotPos = position;
     _shotEl = el;
   }
@@ -477,9 +586,45 @@ class ScanArc {
   int get photos => shots.length;
   int get dotsDone => [for (var k = 0; k < dots; k++) if (dotDone(k)) k].length;
   double get progress => dotsDone / dots;
-  bool get complete => nextDot == null;
+  /// Done when every dot is green.
+  bool get complete => nextDot == null && gap == null;
   bool get canFinish => dotsDone >= dots - 3 && photos >= 20;
+
+  /// Start the walk again from [newOrigin] going [dir] (only before any photo: the hand turned and stayed turned).
+  void restartAt(double newOrigin, int dir) {
+    origin = newOrigin;
+    walkDir = dir;
+    final last = _last;
+    _u = last == null ? 0 : diff(last, newOrigin);
+    furthest = math.max(0, position);
+  }
 }
+
+/// MyFit's walk planned from the hand as it was when it was found on the thumb side: [palm] and [thumb] are the
+/// azimuths facing the palm and the thumb side, [phoneAz] where the phone stood. The first dot is where the phone
+/// stood (kept 50-90 degrees from the palm toward the thumb: nearer the palm the thumb's front goes unseen, past 90 the
+/// last dot comes near the head); the walk goes from there toward the palm. Null when the hand's sides are unclear.
+///
+/// [here]: the first dot where the phone is, wherever that is (the fallback when the thumb side was never reached:
+/// no "walk to the first dot" then; the walk still goes the same way, so it ends short of the thumb side, away from
+/// the head).
+({double origin, int walkDir})? walkStart(double palm, double thumb, double? phoneAz, {bool here = false}) {
+  final d = ScanArc.diff(thumb, palm);
+  if (d.abs() <= 40) return null;
+  final s = d > 0 ? 1 : -1;
+  if (here && phoneAz != null) return (origin: phoneAz, walkDir: -s);
+  final off = phoneAz == null ? 80.0 : (ScanArc.diff(phoneAz, palm) * s).clamp(50.0, 90.0).toDouble();
+  return (origin: (palm + off * s + 360) % 360, walkDir: -s);
+}
+
+/// The way the user walks to go [dir] (+1: the azimuth grows) when walking to the screen's right makes it grow
+/// ([walkSign] +1) or shrink (-1).
+String walkWord(int dir, double walkSign) => dir * walkSign > 0 ? 'right' : 'left';
+
+/// The dot ring runs right to left on screen when the walk goes to the user's left, so the phone's marker moves the
+/// way the user walks. (It used the screen's sense alone: on every walk to the left the ring ran backwards, and
+/// going back to a missed dot moved the marker away from it, 10 Nov 17:06.)
+bool ringMirror(int? walkDir, double walkSign) => (walkDir ?? 1) * walkSign < 0;
 
 // ---- the arm from a hand found by MediaPipe's hand landmarker ---------------------------------------------------
 
@@ -507,16 +652,27 @@ double? handDistance(List<double> lm, List<double> world, List<double> vp) {
   return ds.length < 4 ? null : _median(ds);
 }
 
-/// The hand's landmarks in the AR world, [dist] metres from the camera at [cam] (the hand's centre), each moved by
-/// its own depth in the landmarker's metric shape.
+/// The hand's landmarks in the AR world, the hand's centre [dist] metres in front of the camera at [cam] (depth along
+/// the camera's axis), each landmark at its own depth from the landmarker's metric shape, on its ray. (The depth was
+/// once used as the distance along each ray: a fingertip 10 cm off the middle of the view at 35 cm came out 1.5 cm
+/// near.)
 List<Vec3>? handPoints(List<double> lm, List<double> world, List<double> vp, Vec3 cam, double dist) {
+  final axis = _viewAxis(vp);
   final out = <Vec3>[];
   for (var i = 0; i < 21; i++) {
     final d = _ray(vp, lm[2 * i], lm[2 * i + 1]);
     if (d == null) return null;
-    out.add(_add(cam, d, dist + world[3 * i + 2]));
+    final cos = axis == null ? 1.0 : _dot(d, axis).clamp(0.3, 1.0);
+    out.add(_add(cam, d, (dist + world[3 * i + 2]) / cos));
   }
   return out;
+}
+
+/// The camera's viewing axis (unit, AR world) from its view-projection matrix: clip w is the depth along it.
+Vec3? _viewAxis(List<double> vp) {
+  final a = [vp[3], vp[7], vp[11]];
+  final l = _len(a);
+  return l < 1e-9 ? null : [a[0] / l, a[1] / l, a[2] / l];
 }
 
 /// The arm's cylinder from the hand: its axis runs through the wrist along the middle finger's line (the forearm
@@ -701,4 +857,238 @@ List<double>? handPose(List<double> world) {
 double poseChange(List<double> a, List<double> b) {
   final d = [for (var i = 0; i < math.min(a.length, b.length); i++) (a[i] - b[i]).abs()]..sort();
   return d.isEmpty ? 0 : d[d.length ~/ 2];
+}
+
+/// Where the phone is round the hand in this sighting, degrees: 0 facing the palm, +90 facing the thumb side,
+/// -90 the little finger's side, 180 the back. From the hand's metric shape (camera axes: z away from the phone).
+double? handViewAngle(List<double> w) {
+  if (w.length < 63) return null;
+  List<double> v(int i) => [w[3 * i], w[3 * i + 1], w[3 * i + 2]];
+  List<double> sub(List<double> a, List<double> b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+  double dot(List<double> a, List<double> b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  final a = sub(v(5), v(0)), b = sub(v(17), v(0));
+  var n = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+  final ln = math.sqrt(dot(n, n));
+  if (ln < 1e-6) return null;
+  n = [n[0] / ln, n[1] / ln, n[2] / ln];
+  // out of the palm: the side the thumb lies on (as in _palmSample)
+  final c = [for (var k = 0; k < 3; k++) (v(0)[k] + v(5)[k] + v(17)[k]) / 3];
+  final th = [for (var k = 0; k < 3; k++) (v(2)[k] + v(3)[k] + v(4)[k]) / 3 - c[k]];
+  final side = dot(th, n);
+  if (side.abs() < 0.004) return null;
+  if (side < 0) n = [-n[0], -n[1], -n[2]];
+  // across the hand toward the thumb, square to the palm's normal
+  var t = sub(v(5), v(17));
+  final tn = dot(t, n);
+  t = [t[0] - tn * n[0], t[1] - tn * n[1], t[2] - tn * n[2]];
+  final lt = math.sqrt(dot(t, t));
+  if (lt < 1e-6) return null;
+  return math.atan2(-t[2] / lt, -n[2]) * 180 / math.pi;
+}
+
+/// The neighbouring fingers held too close to see between, by the hand's metric shape (MediaPipe world landmarks):
+/// their tips must be this many times farther apart than their knuckles, else the outlines cannot carve the gap and
+/// the model shows the two fingers joined up to the middle joint (scan 3187, 10 Nov: middle and ring tips 1.4 x
+/// the knuckle spacing in the photos, joined in the model; 93b9: 1.7 x, apart). Returns e.g. 'middle and ring', or
+/// null when every gap is open (or the hand is not measured).
+String? narrowGap(List<double> world) {
+  if (world.length < 63) return null;
+  double d(int a, int b) {
+    final dx = world[3 * a] - world[3 * b], dy = world[3 * a + 1] - world[3 * b + 1], dz = world[3 * a + 2] - world[3 * b + 2];
+    return math.sqrt(dx * dx + dy * dy + dz * dz);
+  }
+
+  // (names, knuckles, tips, least tip / knuckle spacing): the good scans had 2.1, 1.7, 2.3
+  const gaps = [('index and middle', 5, 9, 8, 12, 1.75), ('middle and ring', 9, 13, 12, 16, 1.6), ('ring and little', 13, 17, 16, 20, 1.85)];
+  for (final (name, k1, k2, t1, t2, least) in gaps) {
+    final base = d(k1, k2);
+    if (base < 1e-3) continue;
+    if (d(t1, t2) / base < least) return name;
+  }
+  return null;
+}
+
+/// How big the hand looks: the mean angle (radians) between the viewing rays of a few landmark pairs across and
+/// along the palm, at view-normalised landmarks [lm] with the frame's world -> clip matrix [vp]. Null if not measured.
+double? handAngle(List<double> lm, List<double> vp) {
+  if (lm.length < 42) return null;
+  var sum = 0.0;
+  var n = 0;
+  // along the hand's middle (wrist, middle and ring finger): about the same depth from any side, where across the
+  // palm (index to little knuckle) runs away from the phone seen from the thumb side; 2 tan(a/2), not the angle a,
+  // shrinks as 1 / distance (a replayed exact walk: 43.2 cm for 38.8 with the angles across the palm, 40.6 with these)
+  for (final (i, j) in const [(0, 9), (0, 12), (0, 13), (9, 12)]) {
+    final a = _ray(vp, lm[2 * i], lm[2 * i + 1]), b = _ray(vp, lm[2 * j], lm[2 * j + 1]);
+    if (a == null || b == null) continue;
+    sum += 2 * math.tan(math.acos(_dot(a, b).clamp(-1.0, 1.0)) / 2);
+    n++;
+  }
+  return n < 3 ? null : sum / n;
+}
+
+/// The hand's width across the knuckles as the camera sees it, against its length: (index knuckle - little knuckle)
+/// square to the wrist -> middle-knuckle line, over that line's length, both on the camera's image plane (the screen's
+/// aspect taken out with [vp]). Signed: + when the index knuckle is to the right of the line, fingers up. It narrows
+/// as the phone goes round to either side of the hand and turns negative past it (the back). Measured against the
+/// true angle (scan b9ed, landmarks triangulated from its reconstruction): 0.8 facing the palm, 0.60 at 56 degrees
+/// toward the thumb, 0.35 at 64, 0.15 at 75, 0 at 80; smooth on the thumb side, where the hand finder's own 3D angle
+/// is wrong (30-56 read as 3-9, 59-78 as -5 to -103). Null for a degenerate view.
+double? knuckleSpan(List<double> lm, List<double> vp) {
+  if (lm.length < 42 || vp.length < 16) return null;
+  final sx = _len([vp[0], vp[4], vp[8]]), sy = _len([vp[1], vp[5], vp[9]]);
+  if (sx < 1e-9 || sy < 1e-9) return null;
+  // image-plane coordinates (y up): ndc / focal
+  double x(int i) => 2 * lm[2 * i] / sx;
+  double y(int i) => -2 * lm[2 * i + 1] / sy;
+  final ax = x(9) - x(0), ay = y(9) - y(0);
+  final l2 = ax * ax + ay * ay;
+  if (l2 < 1e-12) return null;
+  final dx = x(5) - x(17), dy = y(5) - y(17);
+  return (dx * ay - dy * ax) / l2; // the span's part to the right of the hand's line (ay, -ax), over its length
+}
+
+/// Where the phone is round the hand before the walk, from readings measured to be right (scan b9ed against its
+/// reconstruction, and a live check of a left hand on 10 Nov 22:20): the knuckle span ([knuckleSpan]) against its
+/// widest, seen facing the palm, says how far round (it narrows to 0 at the side: 70 degrees toward the thumb read
+/// 0.17-0.4 of the widest), and the way the phone has gone round since the palm (the AR tracking) says which side.
+/// The hand finder's own 3D angle is not used for the side it cannot see (toward the thumb it read 0 at 70 degrees);
+/// toward the little finger it is right, and helps only near the palm.
+class StartView {
+  double ref = 0; // the widest knuckle span seen (facing the palm)
+  int sign = 0; // its sign: + when the index knuckle is on the right facing the palm (the thumb is on the right)
+  double? palmAz; // where the phone was then (azimuth round the hand)
+
+  /// A palm view has a span of 0.6-0.85 of the hand's length; under this the palm has not been seen yet.
+  static const minRef = 0.45;
+
+  bool get palmSeen => palmAz != null && ref >= minRef;
+  bool get thumbOnRight => sign > 0;
+
+  /// One sighting: [span] the knuckle span, [az] the phone's azimuth round the hand, [finderAngle] the hand finder's
+  /// angle (or null), [toThumbAz] +1 when the azimuth grows going toward the thumb side, else -1. Returns degrees from
+  /// facing the palm, + toward the thumb, - toward the little finger; null before the palm was seen.
+  double? add({required double span, required double az, double? finderAngle, required int toThumbAz}) {
+    // the palm: the widest the hand looks, where the hand finder agrees it faces the phone
+    if (span.abs() >= ref && (finderAngle == null || finderAngle.abs() <= 30)) {
+      ref = span.abs();
+      sign = span > 0 ? 1 : -1;
+      palmAz = az;
+    }
+    if (!palmSeen) return null;
+    final a = math.acos((span * sign / ref).clamp(-1.0, 1.0)) * 180 / math.pi;
+    // which side: the way the phone went from the palm; within 10 degrees of it, the hand finder (it reads the little
+    // finger's side right, under -30 there)
+    final d = ScanArc.diff(az, palmAz!) * toThumbAz;
+    final thumbSide = d.abs() >= 10 ? d > 0 : (finderAngle == null || finderAngle > -30);
+    return thumbSide ? a : -a;
+  }
+
+  /// How far round from the palm (degrees, 0-180, either side) for a [span] once the palm was seen.
+  double? turned(double span) =>
+      palmSeen ? math.acos((span * sign / ref).clamp(-1.0, 1.0)) * 180 / math.pi : null;
+}
+
+/// The camera's position from its view-projection matrix (the point clip space puts at x = y = w = 0).
+Vec3? cameraCentre(List<double> vp) {
+  final inv = invert(vp);
+  if (inv == null || inv[11].abs() < 1e-12) return null;
+  return [inv[8] / inv[11], inv[9] / inv[11], inv[10] / inv[11]];
+}
+
+/// The 21 landmarks' rays (a point on each and its unit direction, AR world) of one sighting.
+List<(Vec3, Vec3)>? handRays(List<double> lm, List<double> vp) {
+  if (lm.length < 42) return null;
+  final out = <(Vec3, Vec3)>[];
+  for (var i = 0; i < 21; i++) {
+    final p0 = unproject(vp, lm[2 * i], lm[2 * i + 1], 0.0), p1 = unproject(vp, lm[2 * i], lm[2 * i + 1], 1.0);
+    if (p0 == null || p1 == null) return null;
+    out.add((p0, _unit(_sub(p1, p0))));
+  }
+  return out;
+}
+
+/// The hand centre's depth (m) in front of the camera of the last sighting ([lm], [world], [vp]), from all sightings of
+/// the toward-and-back move ([views], see handRays): the rays of each landmark, seen from places 15+ cm apart, meet at
+/// it; its depth in front of the camera less its own depth in the hand's shape (MediaPipe's world z) is the centre's,
+/// as handPoints places it. Median over the landmarks whose rays spread over 1.5+ degrees (on the line of sight they
+/// barely do). Exact for exact sightings (the hand's size on screen read 43 cm for 39), whatever the hand's size, turn
+/// or the phone's tilt. Null with fewer than 6 such landmarks.
+double? distanceByRays(List<List<(Vec3, Vec3)>> views, List<double> lm, List<double> world, List<double> vp) {
+  final cam = cameraCentre(vp);
+  if (views.length < 6 || cam == null || world.length < 63) return null;
+  final ds = <double>[];
+  final axis = _viewAxis(vp)!;
+  for (var i = 0; i < 21; i++) {
+    var rays = [for (final v in views) v[i]];
+    Vec3? x;
+    // solved, the rays more than 1 cm off it dropped (a moment the hand moved), solved again
+    for (var pass = 0; pass < 2 && rays.length >= 6; pass++) {
+      x = _meet(rays);
+      if (x == null) break;
+      final at = x;
+      rays = [for (final r in rays) if (_miss(r, at) <= 0.01) r];
+    }
+    if (x == null || rays.length < 6) continue;
+    // the latest sighting must agree: the depth is taken from it (a hand that turned at the end is not where its
+    // earlier rays met: 22 cm for 35 on a replayed walk)
+    if (_miss(views.last[i], x) > 0.005) continue;
+    var spread = 0.0;
+    for (final r in rays) {
+      spread = math.max(spread, math.acos(_dot(r.$2, rays.first.$2).clamp(-1.0, 1.0)));
+    }
+    if (spread < 1.5 * math.pi / 180) continue;
+    ds.add(_dot(_sub(x, cam), axis) - world[3 * i + 2]); // its depth, less its own depth in the hand
+  }
+  return ds.length < 6 ? null : _median(ds);
+}
+
+/// The point nearest to [rays] (least squares).
+Vec3? _meet(List<(Vec3, Vec3)> rays) {
+  final a = [for (var r = 0; r < 3; r++) List<double>.filled(3, 0)], b = List<double>.filled(3, 0);
+  for (final (o, d) in rays) {
+    for (var r = 0; r < 3; r++) {
+      for (var c = 0; c < 3; c++) {
+        final m = (r == c ? 1.0 : 0.0) - d[r] * d[c];
+        a[r][c] += m;
+        b[r] += m * o[c];
+      }
+    }
+  }
+  return _solve3(a, b);
+}
+
+/// How far [x] is from the ray.
+double _miss((Vec3, Vec3) ray, Vec3 x) {
+  final q = _sub(x, ray.$1);
+  final along = _dot(q, ray.$2);
+  return math.sqrt(math.max(0, _dot(q, q) - along * along));
+}
+
+/// The hand's distance (m) at the start of the toward-and-back move, from how much bigger it looks as the phone goes
+/// toward it: samples of (how far the phone has moved toward the hand, m; [handAngle]). The angle is the hand's size
+/// over its distance, so angle x (D - moved) is the same in every sample: solved for D. The hand's turn does not matter
+/// (seen edge-on it looks smaller in every sample alike), only the phone's measured move does (10 Nov: placed from the
+/// thumb side by its size alone the hand was put at 22 cm for 36). Null without 8 samples over 5 cm of move.
+double? distanceFromApproach(List<(double, double)> samples) {
+  if (samples.length < 8) return null;
+  var lo = double.infinity, hi = -double.infinity;
+  for (final (a, _) in samples) {
+    lo = math.min(lo, a);
+    hi = math.max(hi, a);
+  }
+  if (hi - lo < 0.05) return null;
+  // least squares for D and L in  angle * D - L = angle * moved
+  var s11 = 0.0, s12 = 0.0, s22 = 0.0, b1 = 0.0, b2 = 0.0;
+  for (final (a, t) in samples) {
+    // rows (t, -1) . (D, L) = t * a
+    s11 += t * t;
+    s12 -= t;
+    s22 += 1;
+    b1 += t * t * a;
+    b2 -= t * a;
+  }
+  final det = s11 * s22 - s12 * s12;
+  if (det.abs() < 1e-12) return null;
+  final d = (b1 * s22 - s12 * b2) / det;
+  return d.isFinite ? d : null;
 }

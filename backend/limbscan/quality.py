@@ -8,6 +8,10 @@ import cv2
 import numpy as np
 
 
+GROW_PX = int(__import__('os').environ.get('LIMBSCAN_SHAPE_GROW_PX',
+                                           __import__('os').environ.get('LIMBSCAN_HULL_GROW_PX', '0')))
+
+
 def photo_agreement(model_dir, mask_dir, mesh, n=200000):
     """Median and per-photo overlap (IoU) of the mesh's outline with the cut-outs."""
     import pycolmap
@@ -19,6 +23,8 @@ def photo_agreement(model_dir, mask_dir, mesh, n=200000):
         mk = cv2.imread(str(Path(mask_dir) / (Path(im.name).stem + '.png')), cv2.IMREAD_GRAYSCALE)
         if mk is None:
             continue
+        if GROW_PX:  # the cut-outs as the model was made from them (hull + shape step widen them alike, 9 Nov)
+            mk = cv2.dilate(mk, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * GROW_PX + 1, 2 * GROW_PX + 1)))
         cam = rec.cameras[im.camera_id]
         T = im.cam_from_world()
         Xc = P @ T.rotation.matrix().T + T.translation

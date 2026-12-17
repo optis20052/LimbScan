@@ -4,7 +4,8 @@ import 'dart:io';
 import 'package:dio/dio.dart';
 
 class ScanSummary {
-  ScanSummary(this.id, this.name, this.stage, this.created, this.summary);
+  ScanSummary(this.id, this.name, this.stage, this.created, this.summary, {String? group, this.agreed, this.warning})
+      : group = group ?? id;
 
   factory ScanSummary.fromJson(Map<String, dynamic> j) => ScanSummary(
         j['id'] as String,
@@ -12,6 +13,9 @@ class ScanSummary {
         (j['stage'] ?? 'capturing') as String,
         DateTime.fromMillisecondsSinceEpoch(((j['created'] as num?) ?? 0).toInt() * 1000),
         j['summary'] as Map<String, dynamic>?,
+        group: j['group'] as String?,
+        agreed: j['agreed'] as Map<String, dynamic>?,
+        warning: j['warning'] as Map<String, dynamic>?,
       );
 
   final String id;
@@ -20,11 +24,19 @@ class ScanSummary {
   final DateTime created;
   final Map<String, dynamic>? summary;
 
+  /// The scans of one arm share a group; the server compares their sizes (see [Agreed]).
+  final String group;
+  final Map<String, dynamic>? agreed;
+
+  /// Set when the size of this scan cannot be relied on: {kind: tracking, shift_mm} (the phone's tracking lost its
+  /// place during the scan).
+  final Map<String, dynamic>? warning;
+
   double? get wristGirth => (summary?['wrist_girth_mm'] as num?)?.toDouble();
 }
 
 class ScanStatus {
-  ScanStatus(this.stage, this.progress, this.error, this.photos, {this.summary, this.measurements});
+  ScanStatus(this.stage, this.progress, this.error, this.photos, {this.summary, this.measurements, this.agreed, this.group, this.warning});
 
   final String stage;
   final double progress;
@@ -32,6 +44,12 @@ class ScanStatus {
   final int photos;
   final Map<String, dynamic>? summary;
   final Map<String, dynamic>? measurements;
+
+  /// The size the scans of this arm agree on: {state: agreed | more | disagree, scans, agreeing, want, factor (this
+  /// scan's size over the agreed one), agrees, girths: {wrist: {scan_mm, agreed_mm}, ...}}; null until processed.
+  final Map<String, dynamic>? agreed;
+  final String? group;
+  final Map<String, dynamic>? warning; // see ScanSummary.warning
 
   double? value(String k) => (summary?[k] as num?)?.toDouble();
 
@@ -56,8 +74,10 @@ class LimbScanApi {
     }
   }
 
-  Future<String> createScan(String name) async {
-    final r = await _dio.post('/api/scans', data: FormData.fromMap({'name': name}));
+  /// [group]: the group of an earlier scan of the same arm ("Scan the same arm again"); the server then settles one
+  /// size from the scans that agree.
+  Future<String> createScan(String name, {String? group}) async {
+    final r = await _dio.post('/api/scans', data: FormData.fromMap({'name': name, 'group': ?group}));
     return r.data['id'] as String;
   }
 
@@ -85,6 +105,14 @@ class LimbScanApi {
   Future<void> sendLog(String session, String text) =>
       _dio.post('/api/log', data: FormData.fromMap({'session': session, 'text': text}));
 
+  /// The phone's raw motion during the scan: the server checks the model's size against it.
+  Future<void> uploadMotion(String scanId, String path) async => _dio.post('/api/scans/$scanId/motion',
+      data: FormData.fromMap({'file': await MultipartFile.fromFile(path, filename: 'motion.csv.gz')}));
+
+  /// A scan session's recording (see lib/trace): kept on the server under its file name, for replaying the walk.
+  Future<void> uploadTrace(String path, String name) async => _dio.post('/api/traces',
+      data: FormData.fromMap({'file': await MultipartFile.fromFile(path, filename: name)}));
+
   Future<void> reportCrash(String text) => _dio.post('/api/crash', data: FormData.fromMap({'text': text}));
 
   /// Process the scan. [arm]: the arm cylinder as finally placed ({a, b, r}, AR world metres): the server cuts every
@@ -104,7 +132,9 @@ class LimbScanApi {
     final s = r.data['status'] as Map<String, dynamic>;
     return ScanStatus(s['stage'] as String, ((s['progress'] as num?) ?? 0).toDouble(), s['error'] as String?,
         (r.data['n_input'] as num?)?.toInt() ?? 0,
-        summary: s['summary'] as Map<String, dynamic>?, measurements: r.data['measurements'] as Map<String, dynamic>?);
+        summary: s['summary'] as Map<String, dynamic>?, measurements: r.data['measurements'] as Map<String, dynamic>?,
+        agreed: r.data['agreed'] as Map<String, dynamic>?, group: r.data['group'] as String?,
+        warning: r.data['warning'] as Map<String, dynamic>?);
   }
 
   String fileUrl(String scanId, String name) => '${_dio.options.baseUrl}/api/scans/$scanId/file/result/$name';

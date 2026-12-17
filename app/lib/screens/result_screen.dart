@@ -222,7 +222,9 @@ class _Results extends StatelessWidget {
           ]),
           const SizedBox(height: 14),
           Wrap(spacing: 6, runSpacing: 6, children: [
-            if (scale != null)
+            if (s.warning != null)
+              const Pill('Size not reliable', color: C.amber, icon: Icons.warning_amber_rounded)
+            else if (scale != null)
               Pill('Scale check ${scale.abs() < 1 ? '✓' : '!'} ${scale.toStringAsFixed(1)}%',
                   color: scale.abs() < 1 ? C.teal : C.amber, icon: Icons.straighten_rounded),
             if (cov != null)
@@ -246,6 +248,31 @@ class _Results extends StatelessWidget {
         const SizedBox(width: 10),
         Expanded(child: _Metric('Length', s.value('length_mm'), 'mm', decimals: 0, delay: 6)),
       ]),
+      if (s.warning != null) ...[
+        const SizedBox(height: 14),
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Row(children: [
+                const Icon(Icons.warning_amber_rounded, color: C.amber, size: 22),
+                const SizedBox(width: 10),
+                Expanded(child: Text('Size not reliable: scan again', style: t.titleMedium?.copyWith(color: C.amber))),
+              ]),
+              const SizedBox(height: 6),
+              Text(
+                  "The phone's tracking lost its place during this scan. Scans like this came out 4–11 % wrong in size "
+                  'in four of six cases. Keep the phone pointed at the arm and the room from the moment the hand is '
+                  'found until the last dot, and scan again.',
+                  style: t.bodyMedium),
+            ]),
+          ),
+        ),
+      ],
+      if (s.agreed != null && ((s.agreed!['scans'] as num?) ?? 1) > 1) ...[  // one scan is the result as it is
+        const SizedBox(height: 14),
+        _AgreedCard(s.agreed!),
+      ],
       if (profile.length > 3) ...[
         const SizedBox(height: 18),
         Text('GIRTH ALONG THE ARM', style: t.labelSmall),
@@ -386,4 +413,71 @@ class _ModelPageState extends State<_ModelPage> {
   @override
   Widget build(BuildContext context) =>
       Scaffold(appBar: AppBar(title: const Text('3D model')), body: WebViewWidget(controller: _web));
+}
+
+/// The size the scans of this arm agree on (the server's limbscan/agree.py), shown only when the arm was scanned more
+/// than once: one scan is the normal result, a second is a check of it.
+class _AgreedCard extends StatelessWidget {
+  const _AgreedCard(this.a);
+  final Map<String, dynamic> a;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = Theme.of(context).textTheme;
+    final state = a['state'] as String?;
+    final agrees = a['agrees'] != false;
+    final off = (((a['factor'] as num?) ?? 1).toDouble() - 1) * 100;
+    final offText = '${off >= 0 ? '+' : ''}${off.toStringAsFixed(1)} %';
+    final girths = (a['girths'] as Map?) ?? const {};
+    double? g(String k) => ((girths[k] as Map?)?['agreed_mm'] as num?)?.toDouble();
+    final (color, icon, title, body) = switch (state) {
+      'agreed' => (
+          agrees ? C.teal : C.amber,
+          agrees ? Icons.verified_rounded : Icons.warning_amber_rounded,
+          'Agreed size from ${a['agreeing']} scans',
+          agrees
+              ? 'This scan is $offText against it. For printing, take "STL at the agreed size" on the 3D page.'
+              : 'This scan is $offText against it and is left out: the arm probably moved during the walk.',
+        ),
+      'disagree' => (
+          C.amber,
+          Icons.warning_amber_rounded,
+          'The scans of this arm disagree',
+          'They differ by more than 2 % and there are too few to tell which is right. Scan the same arm once more '
+              'from the home screen.',
+        ),
+      _ => (C.primary, Icons.info_outline_rounded, 'Size check', 'Waiting for the other scan of this arm.'),
+    };
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Row(children: [
+            Icon(icon, color: color, size: 22),
+            const SizedBox(width: 10),
+            Expanded(child: Text(title, style: t.titleMedium)),
+          ]),
+          const SizedBox(height: 6),
+          Text(body, style: t.bodyMedium),
+          if (state == 'agreed') ...[
+            const SizedBox(height: 12),
+            Wrap(spacing: 18, runSpacing: 8, children: [
+              for (final (k, label) in const [
+                ('wrist', 'Wrist'),
+                ('wrist_plus_50', '+50'),
+                ('wrist_plus_100', '+100'),
+                ('wrist_plus_150', '+150'),
+                ('hand_max', 'Hand max'),
+              ])
+                if (g(k) != null)
+                  Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                    Text(label, style: t.labelSmall),
+                    Text('${g(k)!.toStringAsFixed(1)} mm', style: t.titleMedium),
+                  ]),
+            ]),
+          ],
+        ]),
+      ),
+    );
+  }
 }

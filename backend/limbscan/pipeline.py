@@ -17,6 +17,8 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from .arscale import TRUST_MM, tracking_jumped
+
 VIDEO_EXT = {'.mp4', '.mov', '.m4v', '.webm', '.mkv', '.avi', '.3gp'}
 IMAGE_EXT = {'.jpg', '.jpeg', '.png', '.heic', '.heif', '.webp', '.tif', '.tiff'}
 OPENMVS_IMAGE = os.environ.get('LIMBSCAN_OPENMVS_IMAGE', '')
@@ -836,6 +838,9 @@ def run(job_dir, resume=False):
                 for stale in ('bad_masks.json', 'masks_tracked', 'hand_cover.json'):  # from an earlier run of this scan
                     (job.root / 'colmap' / stale).unlink(missing_ok=True)
                 shutil.rmtree(job.root / 'thumbs', ignore_errors=True)  # photo previews with the old cut-outs
+                # the masked photos and stereo of a failed run: a retry with better cut-outs silently reused them
+                for stale in ('images_masked', 'dense'):
+                    shutil.rmtree(job.root / stale, ignore_errors=True)
                 from .segment import build_masks
                 from .prefetch import cached_masks
                 arm_file = job.root / 'arm.json'
@@ -930,7 +935,7 @@ def run(job_dir, resume=False):
                     still = False
             if os.environ.get('LIMBSCAN_LIMB_ONLY') == '1':  # (experiment: never fall back to the room)
                 still = False
-            if mask_dir and (rec.num_reg_images() < 0.5 * n_in or still):
+            if mask_dir and (rec.num_reg_images() < 0.5 * n_in or still or os.environ.get('LIMBSCAN_WHOLE') == '1'):
                 # too few features on the limb alone (plain plastic, smooth skin): place the cameras from the whole
                 # photo (the room around the still limb); the limb masks still cut the dense model
                 job.log(f'[sfm] only {rec.num_reg_images()}/{n_in} photos placed from the limb alone: using the whole photos')
@@ -941,8 +946,11 @@ def run(job_dir, resume=False):
                     rec, job.pieces = first, first_pieces
             # (native app only: its poses and lens 'K' follow the convention _ar_mapping assumes; the old browser
             # capture's poses do not, and the rescue built garbage from them)
+            # (not from tracking that jumped when most photos are already placed: cameras from it are metres off, and
+            # 47 of 54 placed from the photos themselves are far better, 6 Nov)
             if RESCUE and rec.num_reg_images() < 0.9 * n_in and _ar_metas(job) \
-                    and all('pose' in m and m.get('K') for m in _ar_metas(job).values()):
+                    and all('pose' in m and m.get('K') for m in _ar_metas(job).values()) \
+                    and not (rec.num_reg_images() >= 0.75 * n_in and tracking_jumped(_ar_metas(job))):
                 # the photos alone could not place every photo (the scan split: 31 Oct printed hand, 27 + 9 of 40,
                 # the whole palm side lost): every camera from the phone's pose instead, refined on the photos
                 job.log(f'[sfm] only {rec.num_reg_images()}/{n_in} photos placed: cameras from the phone instead')
@@ -951,9 +959,13 @@ def run(job_dir, resume=False):
             job.status('metric scale', 0.35)
             rec, scale_stats = apply_metric(job, rec, image_dir)
             scale_stats['mode'] = 'arm' if ARM_MODE else 'scene'
-            if scale_stats.get('method') == 'ar' and scale_stats.get('ar_residual_median_mm', 0) > 50:
-                # the photos' camera path and the phone's own tracking disagree by centimetres: the limb moved
-                # during the scan (or the photos matched wrongly). Any measurement from this would be made up.
+            if scale_stats.get('method') == 'ar' and scale_stats.get('ar_residual_median_mm', 0) > TRUST_MM:
+                # the photos' camera path and the phone's own tracking disagree by centimetres, with no good stretch
+                # left. Any measurement from this would be made up.
+                if tracking_jumped(_ar_metas(job)):
+                    raise RuntimeError('The phone lost track of its position during the scan, so the size cannot be '
+                                       'measured. Scan again somewhere with a textured background, walking slowly: '
+                                       'big open halls, shiny floors and crowds cause this.')
                 raise RuntimeError(f"The arm moved during the scan (photos and phone tracking differ by "
                                    f"{scale_stats['ar_residual_median_mm']:.0f} mm). Scan again with the elbow resting "
                                    "on a table and the arm completely still.")

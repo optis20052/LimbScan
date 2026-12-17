@@ -192,3 +192,70 @@ def landmarks_in_model(model_dir, dets, tol_mm=10.0, min_views=6):
         if t is not None and len(t[1]) >= min_views:
             out[k] = t[0]
     return out
+
+
+# the finger joints judged for movement: thumb IP and tip, and each finger's middle, last joint and tip
+_FINGER_JOINTS = (3, 4, 6, 7, 8, 10, 11, 12, 14, 15, 16, 18, 19, 20)
+
+
+def fingers_moved_rays(per, tol_mm=6.0, share=0.4, min_facing=0.45, max_share=0.3):
+    """Photos in which the fingers sat somewhere else than in most photos (they moved during the walk): `per` maps a
+    photo name to (camera centre, [ray of each of the 21 landmarks]) in mm. Each joint is placed where most photos'
+    rays meet (a tight 4 mm consensus, so a few moved photos do not drag it); a photo whose rays miss more than
+    `share` of the judged joints by over `tol_mm` is flagged. Only photos that see the palm or the back of the hand
+    (|cos| to the palm's normal >= `min_facing`) are judged: edge-on, the landmarker's fingers are 5-20 mm off in
+    still scans too (93b9, 10 Nov). Nothing is flagged when more than `max_share` of the photos would be (then the
+    hand moved as a whole, or the check is wrong). Returns (set of names, details for the log)."""
+    names = list(per)
+    if len(names) < 12:
+        return set(), 'too few photos'
+    X = {}
+    for k in range(21):
+        t = triangulate([per[n][1][k] for n in names], tol=4.0)
+        if t is not None and len(t[1]) >= max(6, len(names) // 3):
+            X[k] = t[0]
+    if not all(k in X for k in (0, 5, 9, 17)):
+        return set(), 'palm not placed'
+    nrm = np.cross(X[5] - X[0], X[17] - X[0])
+    nrm /= np.linalg.norm(nrm)
+    joints = [k for k in _FINGER_JOINTS if k in X]
+    if len(joints) < 8:
+        return set(), f'{len(joints)} finger joints placed'
+    moved, judged = [], 0
+    for n in names:
+        c, rays = per[n]
+        v = np.asarray(c, float) - X[9]
+        if abs(v @ nrm) / (np.linalg.norm(v) + 1e-9) < min_facing:
+            continue
+        judged += 1
+        miss = np.array([_off(X[k], rays[k]) for k in joints])
+        if np.mean(miss > tol_mm) >= share:
+            moved.append((n, float(np.median(miss))))
+    if len(moved) > max_share * len(names):
+        return set(), f'{len(moved)} of {len(names)} photos off: not left out (too many)'
+    return {n for n, _ in moved}, (f'{len(moved)} of {judged} photos judged: '
+                                   + ', '.join(f'{n} {m:.1f} mm' for n, m in sorted(moved)))
+
+
+def fingers_moved(model_dir, dets, log=print, **kw):
+    """fingers_moved_rays for a reconstruction (mm) and the photos' hand landmarks."""
+    import pycolmap
+    rec = pycolmap.Reconstruction(str(model_dir))
+    per = {}
+    for im in rec.images.values():
+        lm = dets.get(im.name)
+        if lm is None or len(lm) < 21:
+            continue
+        cam = rec.cameras[im.camera_id]
+        T = im.cam_from_world()
+        R = T.rotation.matrix()
+        C = np.asarray(T.inverse().translation, float)
+        xy = cam.cam_from_img(np.array([[p[0] * cam.width, p[1] * cam.height] for p in lm[:21]], float))
+        rays = []
+        for k in range(21):
+            d = R.T @ np.array([xy[k][0], xy[k][1], 1.0])
+            rays.append((C, d / np.linalg.norm(d)))
+        per[im.name] = (C, rays)
+    out, why = fingers_moved_rays(per, **kw)
+    log(f'[hull] fingers moved: {why}')
+    return out

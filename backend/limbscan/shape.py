@@ -14,7 +14,12 @@ import trimesh
 
 IMAGE = os.environ.get('LIMBSCAN_GPU_IMAGE', 'limbgpu')
 CODE = Path(__file__).resolve().parent
-ARGS = os.environ.get('LIMBSCAN_SHAPE_ARGS', 'lr=0.25 w_sil=300 iters=300,200,100 n_pts=100000').split()
+# iters: steps at the coarse, middle and full picture size. 300,200,100 until 12 Nov; two thirds of each gives the same
+# surface within what two runs of the full count differ by (the step draws random surface points), in 68 s instead of
+# 93: against the mean of three full runs, vertex by vertex, an arm scan 0.08 mm typical / 0.51 mm at the 99th
+# percentile (the full runs themselves 0.03-0.06 / 0.48-1.05), the mold 0.14 / 0.83 (0.14-0.34 / 0.61-2.01), and the
+# mold against its design 0.70 mm as before. Half of each (150,100,50) does not: 0.22 / 1.24 on the arm.
+ARGS = os.environ.get('LIMBSCAN_SHAPE_ARGS', 'lr=0.25 w_sil=300 iters=200,130,70 n_pts=100000').split()
 
 
 def available():

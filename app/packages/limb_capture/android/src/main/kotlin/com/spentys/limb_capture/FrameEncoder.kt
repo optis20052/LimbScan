@@ -35,13 +35,15 @@ object FrameEncoder {
         return Raw(out, w, h)
     }
 
-    fun encodePortrait(raw: Raw, dir: String, t: Long, quality: Int = 95): Out {
+    fun encodePortrait(raw: Raw, dir: String, t: Long, quality: Int = 95, maxSide: Int = 0): Out {
         val sharp = sharpness(raw)
         val tmp = ByteArrayOutputStream()
         YuvImage(raw.nv21, ImageFormat.NV21, raw.width, raw.height, null)
             .compressToJpeg(Rect(0, 0, raw.width, raw.height), 100, tmp)
         val land = BitmapFactory.decodeByteArray(tmp.toByteArray(), 0, tmp.size())
-        val portrait = Bitmap.createBitmap(land, 0, 0, land.width, land.height, Matrix().apply { postRotate(90f) }, true)
+        val sc = if (maxSide > 0) minOf(1f, maxSide.toFloat() / maxOf(land.width, land.height)) else 1f
+        val portrait = Bitmap.createBitmap(land, 0, 0, land.width, land.height,
+            Matrix().apply { postRotate(90f); if (sc < 1f) postScale(sc, sc) }, true)
         land.recycle()
         File(dir).mkdirs()
         val f = File(dir, "frame_$t.jpg")

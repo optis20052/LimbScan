@@ -101,6 +101,55 @@ def masks(job, image_dir, arm, metas, dets, out_mvs, log=print):
     return n > 0
 
 
+def _bridge_wrist(mm, P):
+    """A watch or band across the wrist is not skin: the cut-out comes as a hand and a forearm in two pieces, and keeping
+    only one piece left half the photos with the hand and the rest with the forearm (6 Nov, 26 of 52 photos, rejected as
+    a moved hand). The gap is closed, at the wrist only (a closing over the whole hand would fill the finger gaps)."""
+    if cv2.connectedComponents(mm, connectivity=8)[0] <= 2:
+        return mm
+    palm = float(np.linalg.norm(P[0] - P[9]))
+    if palm < 10:
+        return mm
+    r = int(0.3 * palm)
+    closed = cv2.morphologyEx(mm, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1)))
+    disc = np.zeros_like(mm)
+    cv2.circle(disc, tuple(int(v) for v in P[0]), int(0.9 * palm), 1, -1)
+    return mm | (closed & disc)
+
+
+def _widen_convex(near, r):
+    """cv2.dilate(near, ellipse kernel of radius r) for a picture that holds one filled convex shape (every row one run
+    of pixels), without the kernel sweep: a 300 px kernel on a phone photo took 0.1-0.3 s a photo, half of the time
+    spent tidying the tracked cut-outs (12 Nov). Row by row: the kernel's row dy (a centred run, half-widths wl and wr)
+    carries the shape's run in row y + dy to row y, widened by them; the runs landing in a row overlap, so the row is
+    one run from the leftmost start to the rightmost end. The same picture as cv2.dilate, pixel for pixel."""
+    h, w = near.shape
+    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1))
+    has = near.any(1)
+    ys = np.flatnonzero(has)
+    out = np.zeros_like(near)
+    if not len(ys):
+        return out
+    a = near[ys].argmax(1)
+    b = w - 1 - near[ys, ::-1].argmax(1)
+    lo = np.full(h, w, np.int64)
+    hi = np.full(h, -1, np.int64)
+    for i in range(2 * r + 1):
+        nz = np.flatnonzero(k[i])
+        if not len(nz):
+            continue
+        wl, wr = r - nz[0], nz[-1] - r
+        y = ys - (i - r)  # the row this kernel row carries the runs to
+        ok = (y >= 0) & (y < h)
+        np.minimum.at(lo, y[ok], a[ok] - wr)
+        np.maximum.at(hi, y[ok], b[ok] + wl)
+    for y in np.flatnonzero(hi >= lo):
+        x0, x1 = max(int(lo[y]), 0), min(int(hi[y]) + 1, w)
+        if x1 > x0:
+            out[y, x0:x1] = 1
+    return out
+
+
 def _only_limb(m, bgr, lm):
     """The tracked cut-out of a person's limb, without what it ran onto (1 Nov, a real hand held in front of the body:
     the face, the shirt and the other hand were cut out with it in 10 of 54 photos and left lumps in the palm). Only
@@ -111,6 +160,7 @@ def _only_limb(m, bgr, lm):
     P = None
     if lm and len(lm) >= 21:
         P = np.array([[x * w, y * h] for x, y in [q[:2] for q in lm[:21]]], np.float32)
+        mm = _bridge_wrist(mm, P)
         P = P[(P[:, 0] >= 0) & (P[:, 0] < w) & (P[:, 1] >= 0) & (P[:, 1] < h)]
         # the hand found in the photo must be the tracked one (the landmarker sometimes picks the other hand, resting
         # in the lap, when the scanned hand is edge-on in front of the face)
@@ -130,7 +180,7 @@ def _only_limb(m, bgr, lm):
             near = np.zeros((h, w), np.uint8)
             r = int(0.35 * max(np.ptp(P[:, 0]), np.ptp(P[:, 1])))
             cv2.fillConvexPoly(near, cv2.convexHull(P.astype(np.int32)), 1)
-            near = cv2.dilate(near, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1)))
+            near = _widen_convex(near, r)
             other &= near == 0
         other = cv2.morphologyEx((other & (mm > 0)).astype(np.uint8), cv2.MORPH_OPEN, np.ones((7, 7), np.uint8))
         # only large regions (a face, a shirt): small specks are the hair on a forearm read as something else
@@ -205,9 +255,9 @@ def video_masks(job, image_dir, dets, out_mvs, log=print):
         log(f'[samvideo] failed ({" | ".join((r.stdout + r.stderr).strip().splitlines()[-3:])}): keeping the colour cut-out')
         return False
     log(lines[-1])
-    n = 0
     k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (GAP_PX, GAP_PX))
-    for p in (work / 'masks').glob('*.png'):
+
+    def finish(p):
         m = cv2.imread(str(p), cv2.IMREAD_GRAYSCALE)
         old = cv2.imread(str(Path(out_mvs) / p.name), cv2.IMREAD_GRAYSCALE)
         if old is not None and old.shape != m.shape:
@@ -225,7 +275,14 @@ def video_masks(job, image_dir, dets, out_mvs, log=print):
             thin = d & (1 - cv2.morphologyEx(d, cv2.MORPH_OPEN, k))
             m = np.where(thin > 0, 0, m).astype(np.uint8)
         cv2.imwrite(str(Path(out_mvs) / p.name), m)
-        n += 1
+
+    # each photo on its own, several at once (12 Nov: one after the other this took 26 s of a 50-photo scan; the
+    # body-part segmenter in _only_limb keeps one instance per thread)
+    from concurrent.futures import ThreadPoolExecutor
+    todo = sorted((work / 'masks').glob('*.png'))
+    with ThreadPoolExecutor(max_workers=int(os.environ.get('LIMBSCAN_MASK_THREADS', '6'))) as ex:
+        list(ex.map(finish, todo))
+    n = len(todo)
     log(f'[samvideo] {n} photos cut out by tracking the limb in {time.time() - t0:.0f}s')
     if CREASE and n:
         # where neighbouring fingers touch in a photo, the dark crease between them cut in as a thin gap

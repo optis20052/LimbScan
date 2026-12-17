@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:limb_capture/limb_capture.dart';
 import 'package:permission_handler/permission_handler.dart';
@@ -5,6 +6,7 @@ import 'package:permission_handler/permission_handler.dart';
 import '../api/limbscan_api.dart';
 import '../config.dart';
 import '../theme.dart';
+import '../util/ar_ready.dart';
 import '../widgets/illustrations.dart';
 import 'result_screen.dart';
 import 'settings_screen.dart';
@@ -28,6 +30,20 @@ class _HomeScreenState extends State<HomeScreen> {
     super.initState();
     _load();
     _sendCrashReport();
+    // the list again every few seconds while this screen is the one showing: a scan just sent must be in it for
+    // "Scan the same arm again" (the list was only read when the setup screen closed, i.e. before the scan: the
+    // button never showed, 12 Nov), and a scan being processed turns ready by itself
+    _refresh = Timer.periodic(const Duration(seconds: 5), (_) {
+      if (mounted && (ModalRoute.of(context)?.isCurrent ?? false)) _load();
+    });
+  }
+
+  Timer? _refresh;
+
+  @override
+  void dispose() {
+    _refresh?.cancel();
+    super.dispose();
   }
 
   /// If the last session crashed, send the native report to the server so it can be diagnosed.
@@ -41,20 +57,28 @@ class _HomeScreenState extends State<HomeScreen> {
   Future<void> _load() async {
     try {
       final s = await _api.listScans();
-      if (mounted) setState(() { _scans = s; _online = true; });
+      // scans never sent (started, then left or discarded) are not shown: only what was sent for processing
+      final sent = [for (final x in s) if (x.stage != 'capturing') x];
+      if (mounted) setState(() { _scans = sent; _online = true; });
     } catch (e) {
       if (mounted) setState(() => _online = false);
+      return;
     }
   }
 
-  Future<void> _newScan() async {
-    var ar = await LimbCapture.checkAvailability();
-    if (ar == 'install_required') {
-      await LimbCapture.requestInstall();
-      ar = await LimbCapture.checkAvailability();
-    }
-    if (ar != 'supported') {
-      _snack(ar == 'unsupported' ? 'This phone does not support ARCore.' : 'AR is not ready yet ($ar). Try again.');
+  /// The arm scanned last, if that was within three hours: its group ("Scan the same arm again" adds a scan to it).
+  ({String group, int n})? get _again {
+    final live = [for (final s in _scans ?? const <ScanSummary>[]) if (s.stage != 'failed') s];
+    if (live.isEmpty) return null;
+    final last = live.reduce((a, b) => a.created.isAfter(b.created) ? a : b);
+    if (DateTime.now().difference(last.created).inHours >= 3) return null;
+    return (group: last.group, n: live.where((s) => s.group == last.group).length);
+  }
+
+  Future<void> _newScan({String? group}) async {
+    final blocked = await arBlocker();
+    if (blocked != null) {
+      _snack(blocked);
       return;
     }
     if (!(await Permission.camera.request()).isGranted) {
@@ -62,7 +86,7 @@ class _HomeScreenState extends State<HomeScreen> {
       return;
     }
     if (!mounted) return;
-    await Navigator.of(context).push(MaterialPageRoute(builder: (_) => SetupScreen(config: widget.config)));
+    await Navigator.of(context).push(MaterialPageRoute(builder: (_) => SetupScreen(config: widget.config, group: group)));
     _load();
   }
 
@@ -149,6 +173,17 @@ class _HomeScreenState extends State<HomeScreen> {
             icon: const Icon(Icons.view_in_ar_rounded),
             label: const Text('New scan'),
           ),
+          if (_again case final a?) ...[
+            const SizedBox(height: 8),
+            OutlinedButton.icon(
+              onPressed: () => _newScan(group: a.group),
+              icon: const Icon(Icons.replay_rounded),
+              label: const Text('Scan the same arm again'),
+            ),
+            const SizedBox(height: 4),
+            Text('Optional: a second scan of the same arm checks the size of the first.',
+                style: t.bodySmall?.copyWith(color: C.muted)),
+          ],
         ]),
       );
 
@@ -210,12 +245,28 @@ class _ScanTile extends StatelessWidget {
   Widget build(BuildContext context) {
     final t = Theme.of(context).textTheme;
     final (color, label, icon) = switch (s.stage) {
+      'done' when s.warning != null => (C.amber, 'Check', Icons.warning_amber_rounded),
       'done' => (C.teal, 'Ready', Icons.check_circle_rounded),
       'failed' => (C.red, 'Failed', Icons.error_rounded),
       'capturing' => (C.muted, 'Not sent', Icons.pending_rounded),
       _ => (C.amber, 'Processing', Icons.autorenew_rounded),
     };
     final vol = (s.summary?['volume_ml'] as num?)?.toDouble();
+    // the size the scans of this arm agree on, once there are enough of them (else this scan's own)
+    final a = s.agreed;
+    final state = a?['state'] as String?;
+    final agrees = a?['agrees'] != false;
+    final agreedWrist = state == 'agreed' ? (a?['wrist_mm'] as num?)?.toDouble() : null;
+    final unreliable = s.warning != null;
+    final sizeWarn = unreliable || (a != null && (state == 'disagree' || !agrees));
+    final sizeNote = switch (a) {
+      _ when unreliable => 'size not reliable',
+      null => null,
+      _ when !agrees => 'wrist · off, left out',
+      _ when state == 'agreed' => 'wrist · agreed, ${a['agreeing']} scans',
+      _ when state == 'disagree' => 'wrist · scans disagree',
+      _ => null,
+    };
     return Card(
       clipBehavior: Clip.antiAlias,
       child: InkWell(
@@ -239,8 +290,9 @@ class _ScanTile extends StatelessWidget {
             ),
             if (s.wristGirth != null)
               Column(crossAxisAlignment: CrossAxisAlignment.end, children: [
-                Text('${s.wristGirth!.toStringAsFixed(1)} mm', style: t.titleMedium),
-                Text(vol != null ? 'wrist · ${vol.round()} ml' : 'wrist', style: t.bodyMedium),
+                Text('${(agreedWrist ?? s.wristGirth!).toStringAsFixed(1)} mm', style: t.titleMedium),
+                Text(sizeNote ?? (vol != null ? 'wrist · ${vol.round()} ml' : 'wrist'),
+                    style: t.bodyMedium?.copyWith(color: sizeWarn ? C.amber : null)),
               ])
             else
               Pill(label, color: color),
