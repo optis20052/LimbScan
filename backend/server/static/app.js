@@ -1,6 +1,6 @@
 import { $, api, fmt, ui, esc, renameScan } from './common.js?v=6';
 import { S } from './sketches.js';
-import { scanPage, disposeResults } from './results.js?v=15';
+import { scanPage, disposeResults } from './results.js?v=16';
 
 const app = $('#app');
 const store = { get: k => { try { return localStorage.getItem(k); } catch (e) { return null; } }, set: (k, v) => { try { localStorage.setItem(k, v); } catch (e) { } } };

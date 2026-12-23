@@ -276,8 +276,8 @@ class _ResultsState extends State<_Results> {
           icon: Icons.warning_amber_rounded,
           title: 'Size not reliable: scan again',
           text: switch (s.warning!['kind']) {
-            'moved' => 'The arm was still moving while the phone slid left and right, so the girths can be a few percent '
-                'off. Rest the elbow on something, hold still, then start.',
+            'moved' => 'The arm moved while the phone slid left and right, so the girths can be a few percent off. Scan again '
+                'and keep the arm still for those few seconds. A small movement later, during the walk, does no harm.',
             'overlap' => 'Two neighbouring photos of this quick scan show too little of the same arm to be matched, so the '
                 'size between them rests on the phone alone. Scan again with the whole hand and forearm in view at every '
                 'dot, or use a full scan.',

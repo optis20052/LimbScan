@@ -183,7 +183,7 @@ function elbowCard(m) {
 function warningCard(s) {
   const w = s.warning; if (!w) return '';
   const text = {
-    moved: `The arm was still moving (about ${fmt(w.shift_mm / 10, 0)} cm) while the phone slid left and right, so the girths can be a few percent off. Rest the elbow on something, hold still, then start.`,
+    moved: `The arm moved by about ${fmt(w.shift_mm / 10, 0)} cm while the phone slid left and right, so the girths can be a few percent off. Scan again and keep the arm still for those few seconds. A small movement later, during the walk, does no harm.`,
     overlap: 'Two neighbouring photos of this quick scan show too little of the same arm to be matched, so the size between them rests on the phone alone. Scan again with the whole hand and forearm in view at every dot, or use a full scan.',
   }[w.kind] || `The phone's tracking lost its place during this scan (the arm ended up ${fmt(w.shift_mm / 10, 0)} cm from where the app had placed it). Scans like this came out 4–11 % wrong in size in four of six cases. The shape can still be looked at; do not print from it.`;
   return `<div class="card" style="border-color:#d29922"><h2 style="color:#d29922">Size not reliable: scan again</h2>

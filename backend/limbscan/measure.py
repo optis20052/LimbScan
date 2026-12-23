@@ -693,7 +693,9 @@ def past_joint(mesh, end, points, step=5.0):
     if not good.any():
         return None
     good &= girth < 1.3 * np.median(girth[good])
-    good &= girth > 0.9 * np.maximum.accumulate(np.where(good, girth, 0))  # (it does not taper: that is a half-seen stump)
+    # (it does not taper: that is a half-seen stump. Each ring counts as no wider than the next: the first one, beside the
+    # joint, can be a tenth wider than the limb)
+    good &= girth > 0.9 * np.maximum.accumulate(np.where(good, np.minimum(girth, np.r_[girth[1:], np.inf]), 0))
     # the first stretch of whole limb past the joint, up to one ring before it ends
     few = int(PAST_MIN / step)
     j = next((i for i in range(n + 2 - few) if good[i:i + few].all()), None)

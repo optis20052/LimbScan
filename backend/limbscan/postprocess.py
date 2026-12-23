@@ -635,14 +635,6 @@ def finish_surface(job, surf, closed, scale_stats, dense=None, quality_min=None,
     masks = job.root / 'colmap' / 'mask_mvs'
     surf.export(out / 'limb_surface.ply')
     from concurrent.futures import ThreadPoolExecutor
-    quality = None
-    if QUALITY_GATE and (job.root / 'colmap' / 'masks_tracked').exists():
-        # checked beside the measuring below (its cut-outs and drawing work without the interpreter lock), its verdict
-        # taken before anything is measured or exported (22 Dec)
-        from .quality import photo_agreement
-        qx = ThreadPoolExecutor(1)
-        quality = qx.submit(photo_agreement, job.root / 'colmap' / 'metric', masks, surf)
-        qx.shutdown(wait=False)
     # measure on real data only; unseen arcs are completed per section (see measure._complete_polar)
     tip = axis = None
     lmf, model = job.root / 'hand_landmarks.json', job.root / 'colmap' / 'metric'
@@ -674,6 +666,15 @@ def finish_surface(job, surf, closed, scale_stats, dense=None, quality_min=None,
                     (f'; the model goes on past the elbow, with {past[2]:.0f} mm of the upper arm ({past[3]:.0f} % of that '
                      'part measured)' if past else ': cut there') +
                     (' (too little of the elbow and the upper arm in the photos)' if with_elbow and not past else ''))
+    quality = None
+    if QUALITY_GATE and (job.root / 'colmap' / 'masks_tracked').exists():
+        # checked beside the measuring below (its cut-outs and drawing work without the interpreter lock), its verdict
+        # taken before anything is measured or exported (22 Dec); without what is cut off (23 Dec)
+        from .quality import photo_agreement
+        qx = ThreadPoolExecutor(1)
+        quality = qx.submit(photo_agreement, job.root / 'colmap' / 'metric', masks, surf,
+                            end=None if end is None or with_elbow else end[:2])
+        qx.shutdown(wait=False)
     pool, job.sec_pool = getattr(job, 'sec_pool', None), None
     try:
         meas = measure(surf, tip=tip, axis=axis, pool=pool, end=None if end is None else end[0])
@@ -684,8 +685,11 @@ def finish_surface(job, surf, closed, scale_stats, dense=None, quality_min=None,
         med, per = quality.result()
         if med is not None:
             job.log(f'[quality] the model matches its photos: median overlap {med:.3f}, worst {min(per.values()):.3f}')
-            least = QUALITY_MIN_FIT if getattr(job, 'posefit', False) else QUALITY_MIN
-            if med < (least if quality_min is None else quality_min):
+            followed = getattr(job, 'posefit', False)
+            if med < ((QUALITY_MIN_FIT if followed else QUALITY_MIN) if quality_min is None else quality_min):
+                if followed:
+                    from .posefit import Moved
+                    raise Moved(med)
                 raise RuntimeError(f'The model does not match its own photos (overlap {med:.2f}, good scans 0.95+): the '
                                    'hand moved or the fingers changed position during the scan. Scan again with the '
                                    'elbow resting on a table and the hand kept completely still.')
