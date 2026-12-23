@@ -226,7 +226,7 @@ class _OverlayPainter extends CustomPainter {
     }
     final rect = Offset.zero & size;
     final painted = s._painted;
-    final colour = painted ? Colors.white : (locked ? const Color(0xFF3DDC84) : Colors.white);
+    final colour = painted ? Colors.white : (locked ? C.good : Colors.white);
     final m = s._mask;
     if (m != null) {
       final src = Rect.fromLTWH(0, 0, m.width.toDouble(), m.height.toDouble());
@@ -428,7 +428,7 @@ class _GaugePainter extends CustomPainter {
     final track = RRect.fromRectAndRadius(Rect.fromLTWH(x - 4, 0, 8, size.height), const Radius.circular(4));
     canvas.drawRRect(track, Paint()..color = const Color(0x40FFFFFF));
     final zone = Rect.fromLTRB(x - 4, _y(0.5, size), x + 4, _y(0.2, size));
-    canvas.drawRRect(RRect.fromRectAndRadius(zone, const Radius.circular(4)), Paint()..color = C.teal);
+    canvas.drawRRect(RRect.fromRectAndRadius(zone, const Radius.circular(4)), Paint()..color = C.good);
     if (m != null) {
       final y = _y(m!, size);
       final ok = m! >= 0.2 && m! <= 0.5;
@@ -437,7 +437,7 @@ class _GaugePainter extends CustomPainter {
         Offset(x, y),
         9,
         Paint()
-          ..color = C.bg
+          ..color = C.deep
           ..style = PaintingStyle.stroke
           ..strokeWidth = 2,
       );

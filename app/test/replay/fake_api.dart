@@ -12,7 +12,7 @@ class FakeApi extends LimbScanApi {
   bool started = false, deleted = false;
 
   @override
-  Future<String> createScan(String name, {String? group}) async => 'replay';
+  Future<String> createScan(String name, {String? group, bool quick = false, bool walk = false}) async => 'replay';
   @override
   Future<void> uploadFrame(String scanId, File jpeg, Map<String, Object> meta, {int retries = 5}) async => frames++;
   @override

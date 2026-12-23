@@ -9,7 +9,7 @@ import '../capture/arm_model.dart';
 import '../capture/guidance.dart' show azimuthAround;
 import '../theme.dart';
 
-const kGreen = Color(0xFF3DDC84);
+const kGreen = C.good;
 
 /// The placed arm in 3D: a see-through cylinder fixed on the arm. Its side is split into the sectors of the level
 /// ring and its top into the sectors of the ring from above; each turns green once a photo from that side exists.
@@ -376,7 +376,7 @@ class WalkHud extends StatelessWidget {
             key: ValueKey(text),
             margin: const EdgeInsets.symmetric(horizontal: 14),
             padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
-            decoration: BoxDecoration(color: Colors.black.withValues(alpha: 0.6), borderRadius: BorderRadius.circular(16)),
+            decoration: BoxDecoration(color: C.deep.withValues(alpha: 0.82), borderRadius: BorderRadius.circular(18)),
             child: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
@@ -386,7 +386,7 @@ class WalkHud extends StatelessWidget {
                   child: Text(
                     text,
                     maxLines: 2,
-                                        style: TextStyle(color: colour, fontSize: 18, fontWeight: FontWeight.w800, height: 1.15),
+                                        style: display(19, color: colour, height: 1.15),
                   ),
                 ),
               ],
@@ -397,7 +397,7 @@ class WalkHud extends StatelessWidget {
       AnimatedContainer(
         duration: const Duration(milliseconds: 200),
         decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(18),
+          borderRadius: BorderRadius.circular(28),
           border: Border.all(color: colour, width: 4),
         ),
       ),
@@ -443,8 +443,8 @@ class _ArcPainter extends CustomPainter {
       if (done) {
         canvas.drawCircle(p, 8, Paint()..color = kGreen);
       } else if (free ? end : k == next) {
-        canvas.drawCircle(p, 9 + 5 * pulse.value, Paint()..color = C.amber.withValues(alpha: 0.4));
-        canvas.drawCircle(p, 8, Paint()..color = C.amber);
+        canvas.drawCircle(p, 9 + 5 * pulse.value, Paint()..color = C.rose.withValues(alpha: 0.5));
+        canvas.drawCircle(p, 8, Paint()..color = C.primary);
       } else {
         canvas.drawCircle(p, 6, Paint()..color = Colors.white.withValues(alpha: 0.6));
       }
@@ -469,7 +469,7 @@ class _ArcPainter extends CustomPainter {
         ..style = PaintingStyle.stroke
         ..strokeWidth = 7 + 3 * pulse.value
         ..strokeCap = StrokeCap.round
-        ..color = C.amber.withValues(alpha: 0.85));
+        ..color = C.rose.withValues(alpha: 0.9));
     }
     final tick = Paint()..color = Colors.white.withValues(alpha: 0.9);
     for (final p in a.shotPositions) {

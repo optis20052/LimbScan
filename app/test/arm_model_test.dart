@@ -361,6 +361,31 @@ void main() {
       expect(a.origin, 200);
       expect(a.complete, isTrue);
     });
+
+    group('quick scan', () {
+      setUp(() => ScanArc.quick = true);
+      tearDown(() => ScanArc.quick = false);
+
+      test('one walk takes one photo at each of the 8 dots, 40 degrees apart, and nothing between', () {
+        final a = ScanArc()..origin = 300;
+        walk(a, 300, 300 + ScanArc.target + 5);
+        expect(a.photos, 8);
+        expect(a.complete, isTrue);
+        for (var k = 0; k < 8; k++) {
+          expect((a.shotPositions[k] - 40.0 * k).abs(), lessThanOrEqualTo(ScanArc.quickReach));
+        }
+      });
+
+      test('a dot missed is never passed over: the user is sent back to it', () {
+        final a = ScanArc()..origin = 0;
+        final t = walk(a, 0, -140, blocked: (az) => az <= -74 && az >= -86); // no good photo at the dot at 80
+        expect(a.dotDone(2), isFalse);
+        expect(a.mustGoBack, isTrue);
+        walk(a, -140, -78, t0: t);
+        expect(a.dotDone(2), isTrue);
+        expect(a.photos, 4);
+      });
+    });
   });
 
   group('hand pose', () {

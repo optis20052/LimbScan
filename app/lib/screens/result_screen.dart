@@ -5,9 +5,13 @@ import 'package:flutter/material.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 
 import '../api/limbscan_api.dart';
+import '../brand/facet_mesh.dart';
+import '../brand/facets.dart';
+import '../brand/spentys.dart';
 import '../theme.dart';
+import '../widgets/ui.dart';
 
-/// Processing progress (stage by stage), then the measurements natively, with the 3D model a tap away.
+/// Processing progress (the hand built up triangle by triangle), then the scanned limb itself with its measurements.
 class ResultScreen extends StatefulWidget {
   const ResultScreen({super.key, required this.api, required this.scanId, this.name});
   final LimbScanApi api;
@@ -20,13 +24,13 @@ class ResultScreen extends StatefulWidget {
 
 /// Server pipeline stages and the progress value at which each one starts.
 const _stages = [
-  (0.0, 'Receiving photos', Icons.cloud_upload_rounded),
-  (0.05, 'Finding the arm in each photo', Icons.back_hand_rounded),
-  (0.12, 'Matching photos', Icons.join_inner_rounded),
-  (0.25, 'Camera positions', Icons.photo_camera_rounded),
-  (0.35, 'Real-world scale', Icons.straighten_rounded),
-  (0.45, 'Dense 3D reconstruction', Icons.grain_rounded),
-  (0.9, 'Model & measurements', Icons.view_in_ar_rounded),
+  (0.0, 'Receiving the photos'),
+  (0.05, 'Finding the arm in each photo'),
+  (0.12, 'Matching the photos'),
+  (0.25, 'Working out where you stood'),
+  (0.35, 'Measuring the real size'),
+  (0.45, 'Building the surface'),
+  (0.9, 'Measuring the girths'),
 ];
 
 class _ResultScreenState extends State<ResultScreen> {
@@ -38,7 +42,8 @@ class _ResultScreenState extends State<ResultScreen> {
   void initState() {
     super.initState();
     _poll();
-    _timer = Timer.periodic(const Duration(seconds: 2), (_) => _poll());
+    // every half second: the result shows up within ~0.25 s of the server finishing instead of ~1 s (22 Dec)
+    _timer = Timer.periodic(const Duration(milliseconds: 500), (_) => _poll());
   }
 
   @override
@@ -47,35 +52,38 @@ class _ResultScreenState extends State<ResultScreen> {
     super.dispose();
   }
 
+  bool _asking = false; // one question at a time: a late answer must not undo a newer one (e.g. 'done')
+
   Future<void> _poll() async {
+    if (_asking) return;
+    _asking = true;
     try {
       final s = await widget.api.status(widget.scanId);
       if (!mounted) return;
       setState(() => _status = s);
       if (s.done || s.failed) _timer?.cancel();
-    } catch (_) {/* keep polling */}
+    } catch (_) {/* keep polling */} finally {
+      _asking = false;
+    }
   }
-
-  void _open3d() => Navigator.of(context).push(MaterialPageRoute(
-      builder: (_) => _ModelPage(url: widget.api.resultPageUrl(widget.scanId))));
 
   @override
   Widget build(BuildContext context) {
     final s = _status;
     return Scaffold(
-      appBar: AppBar(title: Text(widget.name ?? 'Scan result')),
+      appBar: AppBar(title: Text(widget.name ?? 'Scan')),
       body: SafeArea(
         child: AnimatedSwitcher(
           duration: const Duration(milliseconds: 300),
           child: s == null
-              ? const Center(child: CircularProgressIndicator())
+              ? const Center(child: SpentysLoader(height: 56))
               : s.stage == 'capturing'
                   ? _notSent(s)
                   : s.done
-                  ? _Results(s, on3d: _open3d)
-                  : s.failed
-                      ? _failed(s)
-                      : _processing(s),
+                      ? _Results(s, api: widget.api, scanId: widget.scanId)
+                      : s.failed
+                          ? _failed(s)
+                          : _processing(s),
         ),
       ),
     );
@@ -83,249 +91,373 @@ class _ResultScreenState extends State<ResultScreen> {
 
   Widget _processing(ScanStatus s) {
     final t = Theme.of(context).textTheme;
-    final current = _stages.lastIndexWhere((st) => s.progress >= st.$1);
+    final current = math.max(0, _stages.lastIndexWhere((st) => s.progress >= st.$1));
     final secs = DateTime.now().difference(_started).inSeconds;
-    return ListView(key: const ValueKey('proc'), padding: const EdgeInsets.all(20), children: [
-      Center(
-        child: SizedBox(
-          width: 150,
-          height: 150,
-          child: Stack(fit: StackFit.expand, children: [
-            CircularProgressIndicator(value: s.progress.clamp(0.02, 1.0), strokeWidth: 10, color: C.primary, backgroundColor: C.line),
-            Center(child: Text('${(s.progress * 100).round()}%', style: t.headlineLarge)),
-          ]),
-        ),
+    return ListView(key: const ValueKey('proc'), padding: const EdgeInsets.fromLTRB(14, 4, 14, 20), children: [
+      Container(
+        height: 400,
+        clipBehavior: Clip.antiAlias,
+        decoration: BoxDecoration(color: C.deep, borderRadius: BorderRadius.circular(32)),
+        child: Stack(fit: StackFit.expand, children: [
+          const GridBackdrop(),
+          TweenAnimationBuilder<double>(
+            tween: Tween(end: s.progress.clamp(0.03, 1.0)),
+            duration: const Duration(milliseconds: 900),
+            curve: Curves.easeInOut,
+            builder: (_, v, _) => Padding(
+              padding: const EdgeInsets.fromLTRB(0, 22, 0, 22),
+              child: FacetHand(built: v, centre: const Alignment(0.25, 0)),
+            ),
+          ),
+          Positioned(
+            left: 22,
+            bottom: 16,
+            child: Text.rich(
+              TextSpan(children: [
+                TextSpan(text: '${(s.progress * 100).round()}'),
+                TextSpan(text: ' %', style: display(24, color: C.ice)),
+              ]),
+              style: display(64, color: Colors.white, height: 1),
+            ),
+          ),
+        ]),
       ),
-      const SizedBox(height: 20),
-      Center(child: Text('Building the 3D model', style: t.headlineSmall)),
-      const SizedBox(height: 4),
-      Center(child: Text('${s.photos} photos · ${secs}s · usually about 90 s', style: t.bodyMedium)),
-      const SizedBox(height: 24),
-      Card(
-        child: Padding(
-          padding: const EdgeInsets.symmetric(vertical: 8),
-          child: Column(children: [
+      const SizedBox(height: 22),
+      Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 8),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Text(_stages[current].$2, style: t.headlineSmall),
+          const SizedBox(height: 14),
+          Row(children: [
             for (var i = 0; i < _stages.length; i++)
-              ListTile(
-                leading: i < current
-                    ? const Icon(Icons.check_circle_rounded, color: C.teal)
-                    : i == current
-                        ? const SizedBox(width: 24, height: 24, child: CircularProgressIndicator(strokeWidth: 3))
-                        : Icon(_stages[i].$3, color: C.line),
-                title: Text(_stages[i].$2,
-                    style: TextStyle(
-                        color: i <= current ? C.text : C.muted, fontWeight: i == current ? FontWeight.w700 : FontWeight.w500)),
+              Expanded(
+                child: AnimatedContainer(
+                  duration: const Duration(milliseconds: 300),
+                  height: 6,
+                  margin: EdgeInsets.only(right: i + 1 == _stages.length ? 0 : 5),
+                  decoration: BoxDecoration(
+                      color: i < current ? C.sky : (i == current ? C.primary : C.line), borderRadius: BorderRadius.circular(3)),
+                ),
               ),
           ]),
-        ),
+          const SizedBox(height: 14),
+          Text('${s.photos} photos, ${secs < 60 ? '$secs s' : '${secs ~/ 60} min ${secs % 60} s'} so far. Usually a few minutes.',
+              style: t.bodyMedium),
+          const SizedBox(height: 4),
+          Text('You can leave this screen, the work goes on without it.', style: t.bodyMedium),
+        ]),
       ),
-      const SizedBox(height: 12),
-      Text('You can leave this screen: the scan keeps processing on the server.', style: t.bodyMedium, textAlign: TextAlign.center),
     ]);
   }
 
-  /// Photos are on the server but processing was never started (app closed, network drop at the end).
-  Widget _notSent(ScanStatus s) {
+  /// One thing to say in the middle of the screen, and what to do about it.
+  Widget _message(String key, Mood mood, IconData icon, String title, List<String> text, Widget button) {
     final t = Theme.of(context).textTheme;
-    return Padding(
-      key: const ValueKey('notsent'),
-      padding: const EdgeInsets.all(24),
-      child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
-        const Icon(Icons.cloud_done_rounded, size: 56, color: C.primary),
-        const SizedBox(height: 16),
-        Text('${s.photos} photos on the server', style: t.headlineSmall, textAlign: TextAlign.center),
-        const SizedBox(height: 8),
-        Text('This scan was not processed yet.', style: t.bodyMedium, textAlign: TextAlign.center),
-        const SizedBox(height: 24),
-        FilledButton.icon(
-          onPressed: s.photos < 10
-              ? null
-              : () async {
-                  try {
-                    await widget.api.start(widget.scanId);
-                    _timer?.cancel();
-                    _timer = Timer.periodic(const Duration(seconds: 2), (_) => _poll());
-                    _poll();
-                  } catch (_) {
-                    if (mounted) {
-                      ScaffoldMessenger.of(context)
-                          .showSnackBar(const SnackBar(content: Text('Server not reachable. Try again.')));
-                    }
-                  }
-                },
-          icon: const Icon(Icons.play_arrow_rounded),
-          label: const Text('Process now'),
-        ),
-      ]),
+    final (colour, fill, _) = moodColours(mood);
+    return Center(
+      key: ValueKey(key),
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.all(26),
+        child: Column(children: [
+          IconTile(icon, size: 84, colour: colour, fill: fill),
+          const SizedBox(height: 22),
+          Text(title, style: t.headlineSmall, textAlign: TextAlign.center),
+          for (final p in text) ...[
+            const SizedBox(height: 10),
+            Text(p, style: t.bodyLarge?.copyWith(color: C.muted), textAlign: TextAlign.center),
+          ],
+          const SizedBox(height: 28),
+          button,
+        ]),
+      ),
     );
   }
 
-  Widget _failed(ScanStatus s) {
-    final t = Theme.of(context).textTheme;
-    return Padding(
-      key: const ValueKey('fail'),
-      padding: const EdgeInsets.all(24),
-      child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
-        Container(
-          width: 84,
-          height: 84,
-          decoration: BoxDecoration(color: C.red.withValues(alpha: 0.12), shape: BoxShape.circle),
-          child: const Icon(Icons.error_outline_rounded, size: 44, color: C.red),
-        ),
-        const SizedBox(height: 18),
-        Text('The scan could not be measured', style: t.headlineSmall, textAlign: TextAlign.center),
-        const SizedBox(height: 10),
-        Text(s.error ?? 'Processing failed', style: t.bodyMedium, textAlign: TextAlign.center),
-        const SizedBox(height: 10),
-        Text('Usually: the arm moved, or one side was missed. Try again with slower, fuller circles.',
-            style: t.bodyMedium, textAlign: TextAlign.center),
-        const SizedBox(height: 24),
-        FilledButton(onPressed: () => Navigator.pop(context), child: const Text('Back')),
-      ]),
-    );
-  }
+  /// Photos are on the server but processing was never started (app closed, network drop at the end).
+  Widget _notSent(ScanStatus s) => _message('notsent', Mood.info, Icons.cloud_done_rounded, '${s.photos} photos on the server',
+      ['This scan was not processed yet.'],
+      FilledButton(
+        onPressed: s.photos < 10
+            ? null
+            : () async {
+                try {
+                  await widget.api.start(widget.scanId);
+                  _timer?.cancel();
+                  _timer = Timer.periodic(const Duration(milliseconds: 500), (_) => _poll());
+                  _poll();
+                } catch (_) {
+                  if (mounted) {
+                    ScaffoldMessenger.of(context)
+                        .showSnackBar(const SnackBar(content: Text('The server is not answering. Try again.')));
+                  }
+                }
+              },
+        child: const Text('Build the 3D model'),
+      ));
+
+  Widget _failed(ScanStatus s) => _message('fail', Mood.bad, Icons.priority_high_rounded, 'This scan could not be measured', [
+        s.error ?? 'Processing failed.',
+        'Usually the arm moved, or one side was missed. Scan again, a little slower and all the way round.',
+      ], FilledButton(onPressed: () => Navigator.pop(context), child: const Text('Back to your scans')));
 }
 
-class _Results extends StatelessWidget {
-  const _Results(this.s, {required this.on3d});
+/// The places the server measures, from the fingers up the arm.
+const _places = [
+  ('hand_max', 'Hand'),
+  ('wrist', 'Wrist'),
+  ('wrist_plus_50', '5 cm up'),
+  ('wrist_plus_100', '10 cm up'),
+  ('wrist_plus_150', '15 cm up'),
+];
+
+class _Results extends StatefulWidget {
+  const _Results(this.s, {required this.api, required this.scanId});
   final ScanStatus s;
-  final VoidCallback on3d;
+  final LimbScanApi api;
+  final String scanId;
+
+  @override
+  State<_Results> createState() => _ResultsState();
+}
+
+class _ResultsState extends State<_Results> {
+  FacetMesh? _mesh;
+  bool _noMesh = false;
+  String _at = 'wrist';
+
+  ScanStatus get s => widget.s;
+  Map<String, dynamic>? get _lm => s.measurements?['landmarks'] as Map<String, dynamic>?;
+  double? _far(String k) => ((_lm?[k] as Map?)?['s_mm'] as num?)?.toDouble();
+  double? _girth(String k) => s.value('${k}_girth_mm');
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    try {
+      final stations = [
+        for (final (k, _) in _places)
+          if (_far(k) != null && _girth(k) != null) (_far(k)!, _girth(k)!),
+      ];
+      final m = await FacetMesh.fromGlb(await widget.api.model(widget.scanId), stations);
+      if (mounted) setState(() => _mesh = m);
+    } catch (_) {
+      if (mounted) setState(() => _noMesh = true);
+    }
+  }
+
+  void _open3d() => Navigator.of(context)
+      .push(MaterialPageRoute(builder: (_) => _ModelPage(url: widget.api.resultPageUrl(widget.scanId))));
 
   @override
   Widget build(BuildContext context) {
     final t = Theme.of(context).textTheme;
-    final wrist = s.value('wrist_girth_mm');
     final scale = s.value('scale_check_pct');
     final cov = s.value('data_coverage_pct');
     final profile = ((s.measurements?['profile'] as List?) ?? const [])
         .map((e) => (((e as Map)['s_mm'] as num).toDouble(), (e['girth_mm'] as num).toDouble()))
         .toList();
-    final lm = s.measurements?['landmarks'] as Map<String, dynamic>?;
-    final marks = <double>[
-      for (final k in ['wrist', 'wrist_plus_50', 'wrist_plus_100', 'wrist_plus_150'])
-        if (lm?[k]?['s_mm'] is num) (lm![k]['s_mm'] as num).toDouble(),
+    // single cuts between the fingers can read several times too much: the middle one of five neighbours, as the
+    // server does for its own landmarks
+    final smooth = [
+      for (final (i, (x, _)) in profile.indexed)
+        (x, _middle([for (var k = math.max(0, i - 2); k <= math.min(profile.length - 1, i + 2); k++) profile[k].$2])),
     ];
-    return ListView(key: const ValueKey('res'), padding: const EdgeInsets.fromLTRB(20, 8, 20, 24), children: [
-      Container(
-        padding: const EdgeInsets.all(20),
-        decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(24),
-          gradient: const LinearGradient(colors: [Color(0xFF15264A), Color(0xFF0F1A30)]),
-          border: Border.all(color: C.line),
+    final places = [for (final p in _places) if (_girth(p.$1) != null) p];
+    return ListView(key: const ValueKey('res'), padding: const EdgeInsets.fromLTRB(14, 4, 14, 24), children: [
+      _model(),
+      const SizedBox(height: 12),
+      if (s.warning != null) ...[
+        Note(
+          mood: Mood.warn,
+          icon: Icons.warning_amber_rounded,
+          title: 'Size not reliable: scan again',
+          text: switch (s.warning!['kind']) {
+            'moved' => 'The arm was still moving while the phone slid left and right, so the girths can be a few percent '
+                'off. Rest the elbow on something, hold still, then start.',
+            'overlap' => 'Two neighbouring photos of this quick scan show too little of the same arm to be matched, so the '
+                'size between them rests on the phone alone. Scan again with the whole hand and forearm in view at every '
+                'dot, or use a full scan.',
+            _ => "The phone's tracking lost its place during this scan. Scans like this came out 4 to 11 % wrong in size in "
+                'four of six cases. Keep the phone pointed at the arm and the room from the moment the hand is found '
+                'until the last dot, and scan again.',
+          },
         ),
-        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Text('WRIST GIRTH', style: t.labelSmall),
-          const SizedBox(height: 4),
-          Row(crossAxisAlignment: CrossAxisAlignment.end, children: [
-            CountUp(wrist, decimals: 1, style: const TextStyle(color: C.text, fontSize: 48, fontWeight: FontWeight.w800, height: 1)),
-            const Padding(padding: EdgeInsets.only(left: 6, bottom: 6), child: Text('mm', style: TextStyle(color: C.muted, fontSize: 18))),
-          ]),
-          const SizedBox(height: 14),
-          Wrap(spacing: 6, runSpacing: 6, children: [
-            if (s.warning != null)
-              const Pill('Size not reliable', color: C.amber, icon: Icons.warning_amber_rounded)
-            else if (scale != null)
-              Pill('Scale check ${scale.abs() < 1 ? '✓' : '!'} ${scale.toStringAsFixed(1)}%',
-                  color: scale.abs() < 1 ? C.teal : C.amber, icon: Icons.straighten_rounded),
-            if (cov != null)
-              Pill('Coverage ${cov.round()}%', color: cov >= 90 ? C.teal : C.amber, icon: Icons.donut_large_rounded),
-          ]),
+        const SizedBox(height: 12),
+      ],
+      if (s.summary?['elbow'] == false) ...[
+        const Note(
+          mood: Mood.warn,
+          icon: Icons.warning_amber_rounded,
+          title: 'The model ends below the elbow',
+          text: 'Too little of the upper arm was in the photos. For a model with the elbow: sleeve up to the shoulder, elbow in '
+              'the air, and the second round with the phone low.',
+        ),
+        const SizedBox(height: 12),
+      ],
+      if ((s.value('elbow_seen_pct') ?? 100) < 85) ...[
+        Note(
+          mood: Mood.warn,
+          icon: Icons.warning_amber_rounded,
+          title: 'Part of the elbow is a guess',
+          text: 'About ${(100 - s.value('elbow_seen_pct')!).round()} % of its skin, mostly the underside, was in no photo. '
+              'Scan again and take the second round lower: phone below the elbow, looking up.',
+        ),
+        const SizedBox(height: 12),
+      ],
+      Panel(
+        padding: const EdgeInsets.symmetric(vertical: 6),
+        child: Column(children: [
+          for (final (i, (k, label)) in places.indexed) ...[
+            if (i > 0) const Divider(height: 1, thickness: 1, color: C.line, indent: 18, endIndent: 18),
+            _PlaceRow(label: label, value: _girth(k)!, selected: k == _at, onTap: () => setState(() => _at = k)),
+          ],
         ]),
       ),
-      const SizedBox(height: 14),
+      const SizedBox(height: 12),
       Row(children: [
-        Expanded(child: _Metric('Wrist +50', s.value('wrist_plus_50_girth_mm'), 'mm', delay: 1)),
-        const SizedBox(width: 10),
-        Expanded(child: _Metric('Wrist +100', s.value('wrist_plus_100_girth_mm'), 'mm', delay: 2)),
-        const SizedBox(width: 10),
-        Expanded(child: _Metric('Wrist +150', s.value('wrist_plus_150_girth_mm'), 'mm', delay: 3)),
+        Expanded(child: _Figure('Forearm volume', s.value('volume_ml'), 'ml')),
+        const SizedBox(width: 12),
+        Expanded(child: _Figure('Scanned length', s.value('length_mm'), 'mm')),
       ]),
-      const SizedBox(height: 10),
-      Row(children: [
-        Expanded(child: _Metric('Forearm volume', s.value('volume_ml'), 'ml', decimals: 0, delay: 4)),
-        const SizedBox(width: 10),
-        Expanded(child: _Metric('Hand max', s.value('hand_max_girth_mm'), 'mm', delay: 5)),
-        const SizedBox(width: 10),
-        Expanded(child: _Metric('Length', s.value('length_mm'), 'mm', decimals: 0, delay: 6)),
-      ]),
-      if (s.warning != null) ...[
-        const SizedBox(height: 14),
-        Card(
-          child: Padding(
-            padding: const EdgeInsets.all(16),
-            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              Row(children: [
-                const Icon(Icons.warning_amber_rounded, color: C.amber, size: 22),
-                const SizedBox(width: 10),
-                Expanded(child: Text('Size not reliable: scan again', style: t.titleMedium?.copyWith(color: C.amber))),
-              ]),
-              const SizedBox(height: 6),
-              Text(
-                  "The phone's tracking lost its place during this scan. Scans like this came out 4–11 % wrong in size "
-                  'in four of six cases. Keep the phone pointed at the arm and the room from the moment the hand is '
-                  'found until the last dot, and scan again.',
-                  style: t.bodyMedium),
-            ]),
-          ),
-        ),
-      ],
+      const SizedBox(height: 12),
       if (s.agreed != null && ((s.agreed!['scans'] as num?) ?? 1) > 1) ...[  // one scan is the result as it is
-        const SizedBox(height: 14),
         _AgreedCard(s.agreed!),
+        const SizedBox(height: 12),
       ],
       if (profile.length > 3) ...[
-        const SizedBox(height: 18),
-        Text('GIRTH ALONG THE ARM', style: t.labelSmall),
-        const SizedBox(height: 8),
-        Card(
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(12, 16, 16, 12),
-            child: SizedBox(height: 170, child: CustomPaint(size: Size.infinite, painter: _ProfilePainter(profile, marks))),
+        Panel(
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Text('Girth along the arm', style: t.titleLarge),
+            const SizedBox(height: 14),
+            SizedBox(
+              height: 190,
+              child: CustomPaint(size: Size.infinite, painter: _ProfilePainter(smooth, _far(_at), _girth(_at))),
+            ),
+          ]),
+        ),
+        const SizedBox(height: 12),
+      ],
+      if (s.warning == null && (scale != null || cov != null))
+        Padding(
+          padding: const EdgeInsets.fromLTRB(4, 2, 4, 14),
+          child: Wrap(spacing: 8, runSpacing: 8, children: [
+            if (scale != null)
+              Pill(scale.abs() < 1 ? 'Size checked' : 'Size check ${scale.toStringAsFixed(1)} % off',
+                  mood: scale.abs() < 1 ? Mood.good : Mood.warn, icon: Icons.straighten_rounded),
+            if (cov != null)
+              Pill('${cov.round()} % of the limb seen', mood: cov >= 90 ? Mood.good : Mood.warn, icon: Icons.visibility_rounded),
+          ]),
+        ),
+      FilledButton(onPressed: _open3d, child: const Text('Open the full 3D model')),
+    ]);
+  }
+
+  /// The limb itself; the chosen place stands out on it and in large figures.
+  Widget _model() {
+    final m = _mesh, g = _girth(_at);
+    final name = _places.firstWhere((p) => p.$1 == _at).$2;
+    return Container(
+      height: 430,
+      clipBehavior: Clip.antiAlias,
+      decoration: BoxDecoration(color: C.deep, borderRadius: BorderRadius.circular(32)),
+      child: Stack(fit: StackFit.expand, children: [
+        const GridBackdrop(),
+        if (m != null)
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 16),
+            child: FacetLimb(mesh: m, bands: [
+              for (final (k, _) in _places)
+                if (_far(k) != null && _girth(k) != null) FacetBand(m.top - _far(k)!, strong: k == _at),
+            ]),
+          )
+        else if (!_noMesh)
+          const Center(child: SpentysLoader(height: 52, dark: true)),
+        Positioned(
+          left: 22,
+          bottom: 18,
+          child: IgnorePointer(
+            child: MediaQuery.withClampedTextScaling(
+              maxScaleFactor: 1.1,
+              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Text(name, style: display(21, color: C.ice)),
+              const SizedBox(height: 2),
+              CountUp(g, key: ValueKey(_at), decimals: 1,
+                    style: display(math.min(48, MediaQuery.sizeOf(context).width * 0.117), color: Colors.white, height: 1.05)),
+              Text('mm around', style: display(17, color: C.ice)),
+            ])),
           ),
         ),
-      ],
-      const SizedBox(height: 18),
-      FilledButton.icon(onPressed: on3d, icon: const Icon(Icons.view_in_ar_rounded), label: const Text('View 3D model')),
-    ]);
+        if (_noMesh)
+          const Positioned(
+            left: 22,
+            right: 22,
+            top: 22,
+            child: Text('The 3D view could not be loaded. The measurements are complete.',
+                style: TextStyle(color: C.ice, fontSize: 14, height: 1.4)),
+          ),
+      ]),
+    );
   }
 }
 
-class _Metric extends StatelessWidget {
-  const _Metric(this.label, this.value, this.unit, {this.decimals = 1, this.delay = 0});
+class _PlaceRow extends StatelessWidget {
+  const _PlaceRow({required this.label, required this.value, required this.selected, required this.onTap});
   final String label;
-  final double? value;
-  final String unit;
-  final int decimals;
-  final int delay; // stagger: cards fill in one after another
+  final double value;
+  final bool selected;
+  final VoidCallback onTap;
 
   @override
-  Widget build(BuildContext context) => TweenAnimationBuilder<double>(
-        tween: Tween(begin: 0, end: 1),
-        duration: Duration(milliseconds: 400 + 90 * delay),
-        curve: Curves.easeOut,
-        builder: (_, v, child) => Opacity(
-          opacity: ((v * (4 + delay) - delay) / 4).clamp(0.0, 1.0),
-          child: Transform.translate(offset: Offset(0, 12 * (1 - v)), child: child),
-        ),
-        child: Card(
+  Widget build(BuildContext context) => Semantics(
+        button: true,
+        selected: selected,
+        child: InkWell(
+          onTap: onTap,
           child: Padding(
-            padding: const EdgeInsets.all(12),
-            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              Text(label, style: Theme.of(context).textTheme.bodyMedium, maxLines: 1, overflow: TextOverflow.ellipsis),
-              const SizedBox(height: 6),
-              FittedBox(
-                fit: BoxFit.scaleDown,
-                alignment: Alignment.centerLeft,
-                child: Row(crossAxisAlignment: CrossAxisAlignment.end, children: [
-                  CountUp(value,
-                      decimals: decimals,
-                      style: const TextStyle(color: C.text, fontSize: 22, fontWeight: FontWeight.w800)),
-                  Text(' $unit', style: const TextStyle(color: C.muted, fontSize: 12)),
-                ]),
+            padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 14),
+            child: Row(children: [
+              AnimatedContainer(
+                duration: const Duration(milliseconds: 200),
+                width: selected ? 22 : 12,
+                height: 5,
+                decoration: BoxDecoration(color: selected ? C.primary : C.line, borderRadius: BorderRadius.circular(3)),
               ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Text(label,
+                    style: TextStyle(fontSize: 16, fontWeight: selected ? FontWeight.w600 : FontWeight.w500, color: C.text)),
+              ),
+              Text(value.toStringAsFixed(1), style: display(22, color: selected ? C.primary : C.text)),
+              const SizedBox(width: 5),
+              const Text('mm', style: TextStyle(fontSize: 13.5, color: C.faint)),
             ]),
           ),
         ),
+      );
+}
+
+class _Figure extends StatelessWidget {
+  const _Figure(this.label, this.value, this.unit);
+  final String label;
+  final double? value;
+  final String unit;
+
+  @override
+  Widget build(BuildContext context) => Panel(
+        padding: const EdgeInsets.fromLTRB(18, 15, 14, 15),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Text(label, style: Theme.of(context).textTheme.bodyMedium, maxLines: 1, overflow: TextOverflow.ellipsis),
+          const SizedBox(height: 4),
+          Row(crossAxisAlignment: CrossAxisAlignment.baseline, textBaseline: TextBaseline.alphabetic, children: [
+            CountUp(value, decimals: 0, style: display(28)),
+            const SizedBox(width: 5),
+            Text(unit, style: const TextStyle(fontSize: 14, color: C.faint)),
+          ]),
+        ]),
       );
 }
 
@@ -340,62 +472,75 @@ class CountUp extends StatelessWidget {
   Widget build(BuildContext context) => value == null
       ? Text('–', style: style)
       : TweenAnimationBuilder<double>(
-          tween: Tween(begin: 0, end: value!),
-          duration: const Duration(milliseconds: 1100),
+          tween: Tween(begin: value! * 0.8, end: value!),
+          duration: const Duration(milliseconds: 700),
           curve: Curves.easeOutCubic,
           builder: (_, v, _) => Text(v.toStringAsFixed(decimals), style: style),
         );
 }
 
-/// Girth (mm) vs distance from the hand end (mm), with the wrist / +50 / +100 / +150 stations marked.
+double _middle(List<double> v) => (v..sort())[v.length ~/ 2];
+
+/// Girth (mm) against the distance from the fingertips, with the chosen place marked.
 class _ProfilePainter extends CustomPainter {
-  _ProfilePainter(this.pts, this.marks);
+  _ProfilePainter(this.pts, this.at, this.girth);
   final List<(double, double)> pts;
-  final List<double> marks;
+  final double? at, girth;
 
   @override
   void paint(Canvas canvas, Size size) {
     final xs = pts.map((p) => p.$1), ys = pts.map((p) => p.$2);
     final x0 = xs.reduce(math.min), x1 = xs.reduce(math.max);
-    final y0 = ys.reduce(math.min) - 10, y1 = ys.reduce(math.max) + 10;
-    const left = 34.0, bottom = 18.0;
-    Offset map(double x, double y) => Offset(
-        left + (x - x0) / (x1 - x0) * (size.width - left), (size.height - bottom) * (1 - (y - y0) / (y1 - y0)));
-    final grid = Paint()..color = C.line;
-    final label = TextStyle(color: C.muted, fontSize: 10);
-    for (var k = 0; k <= 3; k++) {
-      final y = y0 + (y1 - y0) * k / 3;
+    // round steps for the scale
+    final lo = ys.reduce(math.min), hi = ys.reduce(math.max);
+    final step = [10.0, 20.0, 25.0, 50.0, 100.0, 200.0].firstWhere((s) => (hi - lo) / s <= 3.5, orElse: () => 500);
+    final y0 = (lo / step).floor() * step, y1 = (hi / step).ceil() * step;
+    const left = 36.0, bottom = 24.0, top = 6.0;
+    final base = size.height - bottom;
+    Offset map(double x, double y) =>
+        Offset(left + (x - x0) / (x1 - x0) * (size.width - left - 6), top + (base - top) * (1 - (y - y0) / (y1 - y0)));
+    const small = TextStyle(fontFamily: kText, color: C.faint, fontSize: 12);
+    for (var y = y0; y <= y1 + 1e-6; y += step) {
       final p = map(x0, y);
-      canvas.drawLine(p, Offset(size.width, p.dy), grid);
-      _text(canvas, '${y.round()}', Offset(0, p.dy - 6), label);
+      canvas.drawLine(p, Offset(size.width, p.dy), Paint()..color = C.line);
+      _text(canvas, '${y.round()}', Offset(0, p.dy), small);
     }
-    for (final m in marks) {
-      final p = map(m, y0);
-      canvas.drawLine(Offset(p.dx, 0), Offset(p.dx, size.height - bottom), Paint()..color = C.primary.withValues(alpha: 0.35));
+    final line = Path(), area = Path()..moveTo(map(x0, y0).dx, base);
+    for (final (i, (x, y)) in pts.indexed) {
+      final p = map(x, y);
+      i == 0 ? line.moveTo(p.dx, p.dy) : line.lineTo(p.dx, p.dy);
+      area.lineTo(p.dx, p.dy);
     }
-    final path = Path();
-    for (var i = 0; i < pts.length; i++) {
-      final p = map(pts[i].$1, pts[i].$2);
-      i == 0 ? path.moveTo(p.dx, p.dy) : path.lineTo(p.dx, p.dy);
+    area
+      ..lineTo(map(x1, y0).dx, base)
+      ..close();
+    canvas.drawPath(area, Paint()..color = C.frost);
+    canvas.drawPath(line, Paint()
+      ..color = C.blue
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 2.6
+      ..strokeJoin = StrokeJoin.round
+      ..strokeCap = StrokeCap.round);
+    if (at != null && girth != null) {
+      final p = map(at!, girth!.clamp(y0, y1));
+      canvas.drawLine(Offset(p.dx, base), p, Paint()..color = C.primary..strokeWidth = 2);
+      canvas.drawCircle(p, 7, Paint()..color = Colors.white);
+      canvas.drawCircle(p, 5, Paint()..color = C.primary);
     }
-    canvas.drawPath(
-        path,
-        Paint()
-          ..color = C.teal
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = 2.5
-          ..strokeJoin = StrokeJoin.round);
-    _text(canvas, 'hand', Offset(left, size.height - 12), label);
-    _text(canvas, 'elbow →', Offset(size.width - 44, size.height - 12), label);
+    _text(canvas, 'fingertips', Offset(left, size.height - 7), small);
+    _text(canvas, 'up the arm', Offset(size.width - 6, size.height - 7), small, end: true);
   }
 
-  void _text(Canvas c, String s, Offset o, TextStyle st) =>
-      (TextPainter(text: TextSpan(text: s, style: st), textDirection: TextDirection.ltr)..layout()).paint(c, o);
+  void _text(Canvas c, String s, Offset o, TextStyle st, {bool end = false}) {
+    final tp = TextPainter(text: TextSpan(text: s, style: st), textDirection: TextDirection.ltr)..layout();
+    tp.paint(c, Offset(end ? o.dx - tp.width : o.dx, o.dy - tp.height / 2));
+  }
 
   @override
-  bool shouldRepaint(covariant _ProfilePainter o) => o.pts != pts;
+  bool shouldRepaint(covariant _ProfilePainter o) => o.pts != pts || o.at != at;
 }
 
+/// The server's own 3D page (model, photos, files to download), in the app's colours.
 class _ModelPage extends StatefulWidget {
   const _ModelPage({required this.url});
   final String url;
@@ -405,14 +550,36 @@ class _ModelPage extends StatefulWidget {
 }
 
 class _ModelPageState extends State<_ModelPage> {
-  late final _web = WebViewController()
+  bool _ready = false;
+
+  static const _dress = '''
+(() => {
+  const s = document.createElement('style');
+  s.textContent = `:root{--bg:#fafbfc;--card:#fff;--line:#d8e5ef;--fg:#223750;--mut:#40546c;--acc:#e6337c;--ok:#027a48;--warn:#8a5500;--bad:#b42318}
+    body{font-family:system-ui,sans-serif} header{display:none!important}
+    .card{border-radius:24px} button,.btn{border-radius:16px} button.sec,.btn.sec{background:#eff5fa}
+    .pill,.bar{background:#eff5fa} .stat{background:#fafbfc;border-radius:16px} #viewer{border-radius:20px}
+    .vbar button{background:#eff5fa;color:#223750} .vbar button.on{color:#fff} .vhint{color:#acceee}`;
+  document.head.appendChild(s);
+})()''';
+
+  late final WebViewController _web = WebViewController()
     ..setJavaScriptMode(JavaScriptMode.unrestricted)
     ..setBackgroundColor(C.bg)
+    ..setNavigationDelegate(NavigationDelegate(onPageFinished: (_) async {
+      await _web.runJavaScript(_dress);
+      if (mounted) setState(() => _ready = true);
+    }))
     ..loadRequest(Uri.parse(widget.url));
 
   @override
-  Widget build(BuildContext context) =>
-      Scaffold(appBar: AppBar(title: const Text('3D model')), body: WebViewWidget(controller: _web));
+  Widget build(BuildContext context) => Scaffold(
+        appBar: AppBar(title: const Text('3D model')),
+        body: Stack(fit: StackFit.expand, children: [
+          WebViewWidget(controller: _web),
+          if (!_ready) const ColoredBox(color: C.bg, child: Center(child: SpentysLoader(height: 56))),
+        ]),
+      );
 }
 
 /// The size the scans of this arm agree on (the server's limbscan/agree.py), shown only when the arm was scanned more
@@ -423,61 +590,48 @@ class _AgreedCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final t = Theme.of(context).textTheme;
     final state = a['state'] as String?;
     final agrees = a['agrees'] != false;
     final off = (((a['factor'] as num?) ?? 1).toDouble() - 1) * 100;
     final offText = '${off >= 0 ? '+' : ''}${off.toStringAsFixed(1)} %';
     final girths = (a['girths'] as Map?) ?? const {};
     double? g(String k) => ((girths[k] as Map?)?['agreed_mm'] as num?)?.toDouble();
-    final (color, icon, title, body) = switch (state) {
+    final (mood, icon, title, body) = switch (state) {
       'agreed' => (
-          agrees ? C.teal : C.amber,
-          agrees ? Icons.verified_rounded : Icons.warning_amber_rounded,
+          agrees ? Mood.good : Mood.warn,
+          agrees ? Icons.check_rounded : Icons.warning_amber_rounded,
           'Agreed size from ${a['agreeing']} scans',
           agrees
               ? 'This scan is $offText against it. For printing, take "STL at the agreed size" on the 3D page.'
               : 'This scan is $offText against it and is left out: the arm probably moved during the walk.',
         ),
       'disagree' => (
-          C.amber,
+          Mood.warn,
           Icons.warning_amber_rounded,
           'The scans of this arm disagree',
           'They differ by more than 2 % and there are too few to tell which is right. Scan the same arm once more '
               'from the home screen.',
         ),
-      _ => (C.primary, Icons.info_outline_rounded, 'Size check', 'Waiting for the other scan of this arm.'),
+      _ => (Mood.info, Icons.info_outline_rounded, 'Size check', 'Waiting for the other scan of this arm.'),
     };
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(16),
-        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Row(children: [
-            Icon(icon, color: color, size: 22),
-            const SizedBox(width: 10),
-            Expanded(child: Text(title, style: t.titleMedium)),
-          ]),
-          const SizedBox(height: 6),
-          Text(body, style: t.bodyMedium),
-          if (state == 'agreed') ...[
-            const SizedBox(height: 12),
-            Wrap(spacing: 18, runSpacing: 8, children: [
-              for (final (k, label) in const [
-                ('wrist', 'Wrist'),
-                ('wrist_plus_50', '+50'),
-                ('wrist_plus_100', '+100'),
-                ('wrist_plus_150', '+150'),
-                ('hand_max', 'Hand max'),
-              ])
-                if (g(k) != null)
-                  Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                    Text(label, style: t.labelSmall),
-                    Text('${g(k)!.toStringAsFixed(1)} mm', style: t.titleMedium),
-                  ]),
-            ]),
-          ],
-        ]),
-      ),
+    return Note(
+      mood: mood,
+      icon: icon,
+      title: title,
+      text: body,
+      action: state != 'agreed'
+          ? null
+          : Padding(
+              padding: const EdgeInsets.only(top: 14),
+              child: Wrap(spacing: 22, runSpacing: 10, children: [
+                for (final (k, label) in _places)
+                  if (g(k) != null)
+                    Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                      Text(label, style: const TextStyle(fontSize: 13, color: C.muted)),
+                      Text('${g(k)!.toStringAsFixed(1)} mm', style: display(18)),
+                    ]),
+              ]),
+            ),
     );
   }
 }

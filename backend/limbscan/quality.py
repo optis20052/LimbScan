@@ -16,13 +16,15 @@ def photo_agreement(model_dir, mask_dir, mesh, n=200000):
     """Median and per-photo overlap (IoU) of the mesh's outline with the cut-outs."""
     import pycolmap
     import trimesh
+    from .posefit import unknown_dir
     rec = pycolmap.Reconstruction(str(model_dir))
     P = trimesh.sample.sample_surface(mesh, n, seed=0)[0]
-    out = {}
-    for im in rec.images.values():
+    hidden = unknown_dir(mask_dir)
+
+    def one(im):  # (every photo on its own: several at once, cv2 and numpy work without the interpreter lock)
         mk = cv2.imread(str(Path(mask_dir) / (Path(im.name).stem + '.png')), cv2.IMREAD_GRAYSCALE)
         if mk is None:
-            continue
+            return None
         if GROW_PX:  # the cut-outs as the model was made from them (hull + shape step widen them alike, 9 Nov)
             mk = cv2.dilate(mk, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * GROW_PX + 1, 2 * GROW_PX + 1)))
         cam = rec.cameras[im.camera_id]
@@ -37,5 +39,13 @@ def photo_agreement(model_dir, mask_dir, mesh, n=200000):
         s[v[ok], u[ok]] = 1
         s = cv2.morphologyEx(s, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8)) > 0
         a = mk > 127
-        out[im.name] = float((a & s).sum() / max(1, (a | s).sum()))
+        u = cv2.imread(str(hidden / (Path(im.name).stem + '.png')), cv2.IMREAD_GRAYSCALE) if hidden.exists() else None
+        if u is not None:  # (a sleeve in front of the elbow: the photo says nothing there)
+            a, s = a & (u <= 127), s & (u <= 127)
+        return float((a & s).sum() / max(1, (a | s).sum()))
+    from concurrent.futures import ThreadPoolExecutor
+    ims = list(rec.images.values())
+    with ThreadPoolExecutor(8) as ex:
+        vals = list(ex.map(one, ims))
+    out = {im.name: v for im, v in zip(ims, vals) if v is not None}
     return (float(np.median(list(out.values()))) if out else None), out

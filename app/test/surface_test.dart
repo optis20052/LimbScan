@@ -98,11 +98,12 @@ void main() {
 
   test('the live mask is coloured green where scanned and white where not', () {
     // (colours are also smoothed over time, so each view gets its own coverage model here)
-    final front = scan([for (var d = -45.0; d <= 45; d += 15) d]).shade(mask(camera(0).$2), 0, 0, record: false)!;
+    final later = DateTime.now().millisecondsSinceEpoch + 5000; // past the white flash of a spot just scanned
+    final front = scan([for (var d = -45.0; d <= 45; d += 15) d]).shade(mask(camera(0).$2), 0, later, record: false)!;
     final sb = scan([for (var d = -45.0; d <= 45; d += 15) d]);
     late Uint8List back;
     for (var k = 0; k < 10; k++) {
-      back = sb.shade(mask(camera(180).$2), 0, 0, record: false)!; // the colour settles over a few frames
+      back = sb.shade(mask(camera(180).$2), 0, later, record: false)!; // the colour settles over a few frames
     }
     final i = (64 * 72 + 36) * 4; // centre pixel
     expect(front[i + 1] > front[i] + 60, isTrue, reason: 'green: G well above R'); // green

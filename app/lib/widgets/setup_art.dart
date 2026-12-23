@@ -69,9 +69,9 @@ abstract class _Art extends CustomPainter {
 
   /// Text at design point (a, b): [align] -1 ends there, 0 centred, 1 starts there (in the left-hand drawing; the
   /// right-hand one swaps start and end so the words stay beside what they name).
-  void label(String t, double a, double b, {double size = 10.5, Color colour = C.muted, int align = 1, bool bold = false}) {
+  void label(String t, double a, double b, {double size = 11.5, Color colour = C.muted, int align = 1, bool bold = false}) {
     final tp = TextPainter(
-      text: TextSpan(text: t, style: TextStyle(fontFamily: 'Roboto', color: colour, fontSize: size, fontWeight: bold ? FontWeight.w700 : FontWeight.w400, height: 1.2)),
+      text: TextSpan(text: t, style: TextStyle(fontFamily: kText, color: colour, fontSize: size, fontWeight: bold ? FontWeight.w700 : FontWeight.w400, height: 1.2)),
       textDirection: TextDirection.ltr,
       textAlign: TextAlign.center,
     )..layout(maxWidth: 150);
@@ -95,22 +95,22 @@ abstract class _Art extends CustomPainter {
 /// toward you, fingers spread (the hand is the camera's outline, traced from a scanned hand); the phone goes all the
 /// way round it at hand height, above the head (like MyFit's capture).
 class _PosePainter extends _Art {
-  _PosePainter(bool left) : super(left, 360, 210);
+  _PosePainter(bool left) : super(left, 400, 210);
 
   @override
   void paint(Canvas canvas, Size size) {
     begin(canvas, size);
-    const shirt = Color(0xFF4A5A72), hair = Color(0xFF3A2C24);
+    const shirt = C.blue, hair = C.text;
     // the patient
     c.drawRRect(RRect.fromRectAndRadius(Rect.fromPoints(o(108, 140), o(196, 214)), const Radius.circular(24)), fill(shirt));
-    c.drawCircle(o(152, 116), 21, fill(C.skin));
+    c.drawCircle(o(152, 116), 21, fill(C.limb));
     c.drawArc(Rect.fromCircle(center: o(152, 112), radius: 22), math.pi, math.pi, true, fill(hair));
     // the other arm down, the scanned one up: upper arm out and up to the elbow, forearm up
     c.drawLine(o(114, 152), o(102, 206), stroke(shirt, 13));
     c.drawLine(o(188, 150), o(222, 104), stroke(shirt, 14));
     // the ring the phone walks round, behind the hand (its far half)
     final ring = Rect.fromCenter(center: o(232, 58), width: 150, height: 30);
-    final dash = stroke(C.teal, 2.2);
+    final dash = stroke(C.primary, 2.2);
     for (var a = 180.0; a < 360; a += 12) {
       c.drawArc(ring, a * math.pi / 180, 6 * math.pi / 180, false, dash..style = PaintingStyle.stroke);
     }
@@ -120,12 +120,8 @@ class _PosePainter extends _Art {
     for (var a = 0.0; a < 180; a += 12) {
       c.drawArc(ring, a * math.pi / 180, 6 * math.pi / 180, false, dash..style = PaintingStyle.stroke);
     }
-    c.drawRRect(RRect.fromRectAndRadius(Rect.fromCenter(center: o(232, 74), width: 10, height: 16), const Radius.circular(2.5)),
-        fill(Colors.white));
-    // words
-    label('hand up, above the head,\npalm toward you,\nfingers apart if possible', 72, 26, colour: C.text, align: 0, size: 10);
-    label('the phone goes all the way\nround, at hand height', 72, 74, colour: C.teal, align: 0, size: 10);
-    label('seated on a stool', 60, 190, colour: C.muted, align: 0);
+    c.drawRRect(RRect.fromRectAndRadius(Rect.fromCenter(center: o(232, 73), width: 15, height: 25), const Radius.circular(4)),
+        fill(C.primary));
   }
 
   /// The traced hand, filled, its forearm ending at [bottom] (design units).
@@ -149,11 +145,11 @@ class _PosePainter extends _Art {
 
     final a = startOutlineLines[0], b = startOutlineLines[1];
     final body = path([...a, ...b])..close();
-    c.drawPath(body, fill(C.skin));
+    c.drawPath(body, fill(C.limb));
     for (final l in startOutlineLines.skip(2)) {
-      c.drawPath(path(l), stroke(C.skinLine, 1.3)..style = PaintingStyle.stroke);
+      c.drawPath(path(l), stroke(C.limbLine, 1.3)..style = PaintingStyle.stroke);
     }
-    c.drawPath(body, stroke(C.skinLine, 1.2)..style = PaintingStyle.stroke);
+    c.drawPath(body, stroke(C.limbLine, 1.2)..style = PaintingStyle.stroke);
   }
 }
 
@@ -166,7 +162,7 @@ class _WalkPainter extends _Art {
   @override
   void paint(Canvas canvas, Size size) {
     begin(canvas, size);
-    const shirt = Color(0xFF4A5A72), hair = Color(0xFF3A2C24);
+    const shirt = C.blue, hair = C.text;
     final hand = o(170, 104);
     const r = 72.0;
     // the patient below the ring (lower down), dimmed: shoulders and head, facing you (down)
@@ -174,8 +170,8 @@ class _WalkPainter extends _Art {
     c.drawCircle(o(132, 88), 16, fill(hair.withValues(alpha: 0.55)));
     // the arm up to the hand: the hand from above, palm toward you (down), thumb toward the head
     c.drawLine(o(170, 92), o(170, 100), stroke(shirt, 9));
-    c.drawOval(Rect.fromCenter(center: hand, width: 30, height: 10), fill(C.skin));
-    c.drawCircle(o(152, 108), 4.5, fill(C.skin));
+    c.drawOval(Rect.fromCenter(center: hand, width: 30, height: 10), fill(C.limb));
+    c.drawCircle(o(152, 108), 4.5, fill(C.limb));
     // screen angles (y down): 90 = facing the palm (toward you); this drawing walks to your left first
     // MyFit's walk: START on the thumb side (thumb nearest you), toward the palm, round the little finger and the back
     // to just before the head; screen angles (y down): palm = 90, thumb side = 180 (toward the head)
@@ -194,9 +190,9 @@ class _WalkPainter extends _Art {
       final q = at(startDeg - d);
       path.lineTo(q.dx, q.dy);
     }
-    c.drawPath(path, stroke(C.teal.withValues(alpha: 0.55), 3)..style = PaintingStyle.stroke);
+    c.drawPath(path, stroke(C.rose, 3)..style = PaintingStyle.stroke);
     for (var k = 0; k < ScanArc.dots; k++) {
-      c.drawCircle(at(startDeg - k * ScanArc.dotStep), k == 0 ? 6.5 : 4.5, fill(k == 0 ? kStart : C.teal));
+      c.drawCircle(at(startDeg - k * ScanArc.dotStep), k == 0 ? 6.5 : 4.5, fill(k == 0 ? kStart : C.primary));
     }
     final f = (t * 1.15).clamp(0.0, 1.0);
     final ph = at(startDeg - f * ScanArc.target);
@@ -205,13 +201,12 @@ class _WalkPainter extends _Art {
     c.translate(ph.dx, ph.dy);
     c.rotate(math.atan2(toHand.dy, toHand.dx) - math.pi / 2);
     c.drawRRect(RRect.fromRectAndRadius(Rect.fromCenter(center: Offset.zero, width: 9, height: 15), const Radius.circular(2.5)),
-        fill(Colors.white));
+        fill(C.text));
     c.restore();
     final s = at(startDeg);
-    label('START: thumb nearest you', ux(s.dx) - 10, 192, colour: kStart, bold: true, align: 0);
-    label('then across the palm, round the back, to the last dot', 160, 214, colour: C.text, align: 0);
-    label('over the head:\nleft out', 22, 44, align: 1, size: 9.5);
+    label('Start here,\nthumb side', ux(s.dx) - 13, s.dy + 8, colour: kStart, bold: true, align: -1);
+    label('Left out, over\nthe head', ux(s.dx) - 4, 48, align: -1, size: 11);
   }
 
-  static const kStart = Color(0xFF39D98A);
+  static const kStart = C.goodText;
 }

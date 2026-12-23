@@ -1,0 +1,7 @@
+# COLMAP's GPU SIFT for the walk-around scan's video frames (limbscan/gpusift.py): the GPU image (limbgpu) with
+# pycolmap's CUDA build. It runs on the base image's CUDA 12.4 libraries: --no-deps, as the pip CUDA packages it asks for
+# would replace the ones PyTorch uses. libSM/libICE: linked by its OpenGL part.
+#   podman build -t limbsift -f docker/Dockerfile.limbsift docker/
+FROM localhost/limbgpu:latest
+RUN apt-get update && apt-get install -y --no-install-recommends libsm6 libice6 && rm -rf /var/lib/apt/lists/* \
+ && pip install --no-cache-dir --no-deps pycolmap-cuda12==4.2.1

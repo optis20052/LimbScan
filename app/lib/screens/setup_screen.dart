@@ -1,10 +1,10 @@
 import 'package:flutter/material.dart';
 
+import '../brand/facets.dart';
 import '../config.dart';
 import '../theme.dart';
-import '../widgets/illustrations.dart';
 import '../widgets/setup_art.dart';
-import '../widgets/start_hand.dart';
+import '../widgets/ui.dart';
 import 'capture_screen.dart';
 
 /// Four short steps before scanning: which hand, how the arm is held and where to start, light, how it works.
@@ -43,152 +43,219 @@ class _SetupScreenState extends State<SetupScreen> {
   }
 
   @override
-  Widget build(BuildContext context) {
-    final t = Theme.of(context).textTheme;
-    return Scaffold(
-      appBar: AppBar(
-        title: Text('Step ${_page + 1} of $_pages', style: t.bodyMedium),
-        bottom: PreferredSize(
-          preferredSize: const Size.fromHeight(6),
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 20),
-            child: Row(children: [
-              for (var i = 0; i < _pages; i++)
-                Expanded(
-                  child: AnimatedContainer(
-                    duration: const Duration(milliseconds: 250),
-                    height: 4,
-                    margin: const EdgeInsets.symmetric(horizontal: 3),
-                    decoration: BoxDecoration(
-                        color: i <= _page ? C.primary : C.line, borderRadius: BorderRadius.circular(4)),
-                  ),
-                ),
-            ]),
-          ),
+  Widget build(BuildContext context) => Scaffold(
+        appBar: AppBar(
+          title: _Steps(page: _page, names: const ['Hand', 'Position', 'Light', 'Walk']),
+          titleSpacing: 0,
+          toolbarHeight: 64,
         ),
-      ),
-      body: SafeArea(
-        child: Column(children: [
-          Expanded(
-            child: PageView(
-              controller: _pager,
-              onPageChanged: (p) => setState(() => _page = p),
-              children: [_handStep(t), _poseStep(t), _lightStep(t), _stillStep(t)],
+        body: SafeArea(
+          child: Column(children: [
+            Expanded(
+              child: PageView(
+                controller: _pager,
+                onPageChanged: (p) => setState(() => _page = p),
+                children: [_handStep(), _poseStep(), _lightStep(), _walkStep()],
+              ),
             ),
-          ),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(20, 8, 20, 16),
-            child: FilledButton.icon(
-              onPressed: _page == 0 && _hand == null ? null : _next,
-              icon: Icon(_page == _pages - 1 ? Icons.view_in_ar_rounded : Icons.arrow_forward_rounded),
-              label: Text(_page == _pages - 1 ? 'Start scanning' : 'Next'),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 10, 16, 14),
+              child: FilledButton(
+                onPressed: _page == 0 && _hand == null ? null : _next,
+                child: Text(_page == _pages - 1 ? 'Open the camera' : 'Next'),
+              ),
             ),
-          ),
-        ]),
-      ),
-    );
-  }
-
-  Widget _step(TextTheme t, String kicker, String title, String body, List<Widget> children) => ListView(
-        padding: const EdgeInsets.fromLTRB(20, 20, 20, 8),
-        children: [
-          Text(kicker, style: t.labelSmall),
-          const SizedBox(height: 6),
-          Text(title, style: t.headlineSmall),
-          const SizedBox(height: 8),
-          Text(body, style: t.bodyMedium),
-          const SizedBox(height: 18),
-          ...children,
-        ],
+          ]),
+        ),
       );
 
-  Widget _handStep(TextTheme t) => _step(t, 'HAND', 'Which hand are you scanning?',
-          'The pictures and the start point are drawn for this hand.', [
+  Widget _step(String title, String body, List<Widget> children) {
+    final t = Theme.of(context).textTheme;
+    return ListView(padding: const EdgeInsets.fromLTRB(16, 12, 16, 12), children: [
+      Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 6),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Text(title, style: t.headlineMedium),
+          const SizedBox(height: 8),
+          Text(body, style: t.bodyLarge?.copyWith(color: C.muted)),
+        ]),
+      ),
+      const SizedBox(height: 18),
+      ...children,
+    ]);
+  }
+
+  /// A picture on the drawing grid.
+  Widget _picture(Widget child, {double height = 240}) => Panel(
+        padding: EdgeInsets.zero,
+        child: SizedBox(
+          height: height,
+          child: Stack(fit: StackFit.expand, children: [const GridBackdrop(), Padding(padding: const EdgeInsets.all(12), child: child)]),
+        ),
+      );
+
+  Widget _handStep() => _step('Which hand?', 'The pictures and the start point follow your choice.', [
         Row(children: [
-          for (final h in ['left', 'right']) ...[
-            if (h == 'right') const SizedBox(width: 12),
+          for (final left in [true, false]) ...[
+            if (!left) const SizedBox(width: 12),
             Expanded(
               child: _HandCard(
-                left: h == 'left',
-                selected: _hand == h,
-                onTap: () => setState(() => _hand = h),
+                left: left,
+                selected: _hand == (left ? 'left' : 'right'),
+                onTap: () => setState(() => _hand = left ? 'left' : 'right'),
               ),
             ),
           ],
         ]),
       ]);
 
-  Widget _poseStep(TextTheme t) {
+  Widget _poseStep() {
     final left = _hand != 'right';
     if (_pose == 'resting') {
-      return _step(t, 'ARM POSITION', 'Resting position',
-          'Forearm lying on a pillow or the table, hand free past the edge if possible.', [
-        const Card(child: Padding(padding: EdgeInsets.all(12), child: Illustration(Scene.resting, height: 170))),
-        const SizedBox(height: 8),
+      return _step('Rest the arm', 'Forearm on a pillow or the table, the hand free past the edge if possible.', [
+        _picture(
+          Stack(children: [
+            Positioned(
+              left: 0,
+              right: 0,
+              bottom: 34,
+              child: Container(height: 10, decoration: BoxDecoration(color: C.sky, borderRadius: BorderRadius.circular(5))),
+            ),
+            Positioned.fill(
+              bottom: 40,
+              child: FittedBox(
+                alignment: Alignment.bottomCenter, // on the table at any width
+                child: SizedBox(
+                  width: 356,
+                  height: 176,
+                  child: FacetHand(left: left, spin: false, roll: left ? 1.5708 : -1.5708, pitch: 0.1, fill: 0.8, centre: const Alignment(0, 0.15)),
+                ),
+              ),
+            ),
+          ]),
+        ),
+        const SizedBox(height: 18),
+        const _Tip(Icons.back_hand_rounded, 'Hand still', 'Fingers a little apart. No watch or band, sleeve above the elbow.'),
         TextButton(
           onPressed: () => setState(() => _pose = 'upright'),
-          child: const Text('Back to the usual position (arm up)'),
+          child: const Text('Use the raised arm instead'),
         ),
       ]);
     }
-    return _step(t, 'ARM POSITION', 'Set up the ${left ? 'left' : 'right'} arm',
-        'The patient sits on a stool, you stand: the phone at hand height then passes well above their head, all the '
-        'way round (like MyFit).', [
-      Card(child: Padding(padding: const EdgeInsets.all(12), child: ArmPoseArt(left: left))),
-      const SizedBox(height: 12),
-      const _Tip(Icons.back_hand_rounded, 'Arm straight up',
-          'The hand clearly above the top of the head, not beside the face. Palm forward (the way the patient looks), '
-          'fingers a little apart if possible. No watch or band, sleeve above the elbow.'),
+    return _step('Raise the ${left ? 'left' : 'right'} hand', 'The patient sits. You stand, so the phone passes well above their head.', [
+      _picture(ArmPoseArt(left: left), height: 234),
+      const SizedBox(height: 18),
+      const _Tip(Icons.back_hand_rounded, 'Hand above the head, palm forward',
+          'Fingers a little apart if possible. No watch or band, sleeve above the elbow.'),
       const _Tip(Icons.do_not_touch_rounded, 'The hand does not follow the phone',
-          'Tell the patient: keep the hand exactly where it is, do not turn it toward the phone. People do this without '
-          'noticing; the app says so if it happens.'),
+          'Ask the patient to keep it exactly where it is. People turn it without noticing; the app tells you if it happens.'),
       const _Tip(Icons.table_bar_rounded, 'Rest the elbow if you can',
-          'On a table edge, an armrest or the knee. A free arm drifts a few centimetres during the walk without anyone '
-          'noticing, and the size then comes out up to 3 % off.'),
-      const _Tip(Icons.timer_rounded, 'Quick and still',
-          'The fingers must not move until the end: about half a minute. If they get tired, rest and start again.'),
-      const SizedBox(height: 6),
-      Text('WHERE YOU WALK', style: t.labelSmall),
-      const SizedBox(height: 6),
-      Card(child: Padding(padding: const EdgeInsets.all(12), child: WalkPathArt(left: left))),
-      const SizedBox(height: 12),
-      const _Tip(Icons.flag_rounded, 'Start on the thumb side',
-          'Like MyFit: the thumb nearest you, the fingers one behind the other. The small dial on the camera shows '
-          'where you are round the hand: move until the dot is in the green. The outline is only a rough picture.'),
-      const _Tip(Icons.rotate_right_rounded, 'Then one way round',
-          'From the thumb side across the palm, round the little-finger side and the back, to the last dot: it is '
-          'just before the head. The dots turn green by themselves.'),
+          'On a table, an armrest or the knee. A free arm drifts, and the size can come out up to 3 % off.'),
+      const _Tip(Icons.timer_rounded, 'Still for half a minute', 'If the arm gets tired, rest and start again.'),
       TextButton(
         onPressed: () => setState(() => _pose = 'resting'),
-        child: const Text('Patient can\'t hold the forearm up? Resting position'),
+        child: const Text('The patient cannot hold the arm up'),
       ),
     ]);
   }
 
-  Widget _lightStep(TextTheme t) => _step(t, 'LIGHT', 'Light on the arm, not behind it',
-          'Stand with the light behind you. A bright window behind the arm turns the hand into a dark silhouette.', [
-        const Card(child: Padding(padding: EdgeInsets.all(12), child: Illustration(Scene.light, height: 200))),
-        const SizedBox(height: 14),
-        const _Tip(Icons.checkroom_rounded, 'Bare skin', 'Sleeve above the elbow; remove watch and rings if allowed.'),
-        const _Tip(Icons.flashlight_on_rounded, 'Torch on', 'The phone\'s light is on during the scan: even light that moves with the phone. Switch it off on the scan screen before the first photo if it glares.'),
+  Widget _lightStep() => _step('Light in front', 'Stand with the light behind you. A window behind the arm turns the hand into a dark shape.', [
+        Row(children: [
+          for (final ok in [true, false]) ...[
+            if (!ok) const SizedBox(width: 12),
+            Expanded(
+              child: Container(
+                height: 270,
+                clipBehavior: Clip.antiAlias,
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(24),
+                  color: ok ? C.deep : Colors.white,
+                  border: Border.all(color: C.line),
+                  gradient: ok ? null : const RadialGradient(radius: 0.9, colors: [Colors.white, Color(0xFFFFE9B8)]),
+                ),
+                child: Stack(fit: StackFit.expand, children: [
+                  if (ok) const GridBackdrop(),
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(8, 14, 8, 54),
+                    child: FacetHand(left: _hand == 'left', spin: false, colours: ok ? kFacetBlues : kFacetNight),
+                  ),
+                  Positioned(
+                    left: 12,
+                    right: 12,
+                    bottom: 12,
+                    child: Center(
+                      child: Pill(ok ? 'Light on the hand' : 'Light behind it',
+                          mood: ok ? Mood.good : Mood.bad, icon: ok ? Icons.check_rounded : Icons.close_rounded),
+                    ),
+                  ),
+                ]),
+              ),
+            ),
+          ],
+        ]),
+        const SizedBox(height: 18),
+        const _Tip(Icons.checkroom_rounded, 'Bare skin', 'Sleeve above the elbow. Take off the watch, and rings if allowed.'),
+        const _Tip(Icons.flashlight_on_rounded, 'The torch helps',
+            'It is on during the scan. If it glares, switch it off before the first photo.'),
       ]);
 
-  Widget _stillStep(TextTheme t) => _step(t, 'HOW IT WORKS', 'Only the phone moves',
-          'The arm and fingers stay completely still. You walk round the outside of the hand, from the START point '
-          'in the picture, with the whole hand on screen.', [
-        const Card(child: Padding(padding: EdgeInsets.all(12), child: Illustration(Scene.still, height: 170))),
-        const SizedBox(height: 14),
-        const _Tip(Icons.back_hand_rounded, '1. Point at the hand', 'The app finds the hand by itself.'),
-        const _Tip(Icons.swap_vert_rounded, '2. Toward the hand and back',
-            'Move the phone slowly toward the hand and back until the bar is full: this sets the size of the scan.'),
-        const _Tip(Icons.radio_button_checked_rounded, '3. Walk from dot to dot',
-            'Photos are automatic. A dot turns green when it has good photos; if one stays amber, the app sends you '
-            'back to it. It finishes by itself when all dots are green.'),
-        const _Tip(Icons.straighten_rounded, 'No card or markers', 'The phone measures its own movement in millimetres.'),
-        const _Tip(Icons.replay_rounded, 'In doubt, scan once more',
-            'One scan is the result. If a number looks off, "Scan the same arm again" on the home screen compares a '
-            'second scan with the first.'),
-      ]);
+  Widget _walkStep() {
+    final left = _hand != 'right';
+    return _step('Only the phone moves', 'Keep the whole hand on screen and walk once around it. Photos take themselves.', [
+      _picture(FacetHand(left: left, spin: false, orbit: true, fill: 0.9), height: 270),
+      const SizedBox(height: 18),
+      const _Tip(Icons.center_focus_strong_rounded, 'Point at the hand', 'The app finds it by itself.'),
+      const _Tip(Icons.swap_vert_rounded, 'Move toward it and back', 'Slowly, until the bar is full. This sets the size.'),
+      const _Tip(Icons.radio_button_checked_rounded, 'Walk from dot to dot',
+          'Pink is the next dot, green is done. If one stays pink, the app sends you back to it. It ends by itself.'),
+      if (_pose != 'resting') ...[
+        const SizedBox(height: 4),
+        _picture(WalkPathArt(left: left), height: 254),
+        const SizedBox(height: 18),
+        const _Tip(Icons.flag_rounded, 'Start on the thumb side',
+            'The thumb nearest you. The small dial on the camera shows where you stand: bring the dot into the green.'),
+      ],
+    ]);
+  }
+}
+
+/// Where you are in the preparation: numbered, like the steps in Spentys' own scan preparation.
+class _Steps extends StatelessWidget {
+  const _Steps({required this.page, required this.names});
+  final int page;
+  final List<String> names;
+
+  @override
+  Widget build(BuildContext context) => Semantics(
+        label: 'Step ${page + 1} of ${names.length}, ${names[page]}',
+        excludeSemantics: true,
+        child: Row(children: [
+          for (var i = 0; i < names.length; i++) ...[
+            if (i > 0)
+              Expanded(
+                child: Container(
+                    height: 2, constraints: const BoxConstraints(maxWidth: 34), margin: const EdgeInsets.symmetric(horizontal: 6), color: i <= page ? C.primary : C.line),
+              ),
+            AnimatedContainer(
+              duration: const Duration(milliseconds: 240),
+              curve: Curves.easeOutCubic,
+              height: 32,
+              constraints: const BoxConstraints(minWidth: 32),
+              padding: EdgeInsets.symmetric(horizontal: i == page ? 13 : 0),
+              alignment: Alignment.center,
+              decoration: BoxDecoration(
+                color: i == page ? C.primary : (i < page ? C.blush : C.frost),
+                borderRadius: BorderRadius.circular(16),
+              ),
+              child: i < page
+                  ? const Icon(Icons.check_rounded, size: 17, color: C.primary)
+                  : Text(i == page ? '${i + 1}  ${names[i]}' : '${i + 1}',
+                      style: display(15.5, color: i == page ? Colors.white : C.faint, height: 1.2)),
+            ),
+          ],
+          const SizedBox(width: 20),
+        ]),
+      );
 }
 
 class _HandCard extends StatelessWidget {
@@ -198,33 +265,46 @@ class _HandCard extends StatelessWidget {
   final VoidCallback onTap;
 
   @override
-  Widget build(BuildContext context) {
-    final t = Theme.of(context).textTheme;
-    return GestureDetector(
-      onTap: onTap,
-      child: AnimatedContainer(
-        duration: const Duration(milliseconds: 200),
-        padding: const EdgeInsets.symmetric(vertical: 26, horizontal: 12),
-        decoration: BoxDecoration(
-          color: selected ? const Color(0xFF14254A) : C.surface,
-          borderRadius: BorderRadius.circular(20),
-          border: Border.all(color: selected ? C.primary : C.line, width: selected ? 2 : 1),
-        ),
-        child: Column(children: [
-          // the palm as you see it, facing you: a right hand has its thumb on your right
-          SizedBox(
-            height: 96,
-            child: StartHand(left: left, turn: 0, colour: selected ? C.skin : C.muted, fill: selected ? 0.35 : 0.1),
+  Widget build(BuildContext context) => Semantics(
+        button: true,
+        selected: selected,
+        child: GestureDetector(
+          onTap: onTap,
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 240),
+            curve: Curves.easeOutCubic,
+            height: (MediaQuery.sizeOf(context).height * 0.44).clamp(300, 420),
+            clipBehavior: Clip.antiAlias,
+            decoration: BoxDecoration(
+              color: selected ? C.deep : C.surface,
+              borderRadius: BorderRadius.circular(28),
+              border: Border.all(color: selected ? C.deep : C.line, width: 1.5),
+            ),
+            child: Stack(fit: StackFit.expand, children: [
+              const GridBackdrop(),
+              // the palm as you see it, facing you: a right hand has its thumb on your right
+              Padding(
+                padding: const EdgeInsets.fromLTRB(10, 18, 10, 62),
+                child: FacetHand(left: left, spin: false),
+              ),
+              Positioned(
+                left: 16,
+                right: 12,
+                bottom: 14,
+                child: Row(children: [
+                  Expanded(child: Text(left ? 'Left' : 'Right', style: display(22, color: selected ? Colors.white : C.text))),
+                  AnimatedOpacity(
+                    duration: const Duration(milliseconds: 200),
+                    opacity: selected ? 1 : 0,
+                    child: const CircleAvatar(
+                        radius: 14, backgroundColor: C.primary, child: Icon(Icons.check_rounded, size: 18, color: Colors.white)),
+                  ),
+                ]),
+              ),
+            ]),
           ),
-          const SizedBox(height: 10),
-          Text(left ? 'Left hand' : 'Right hand', style: t.titleLarge),
-          const SizedBox(height: 6),
-          Icon(selected ? Icons.radio_button_checked_rounded : Icons.radio_button_off_rounded,
-              color: selected ? C.primary : C.muted),
-        ]),
-      ),
-    );
-  }
+        ),
+      );
 }
 
 class _Tip extends StatelessWidget {
@@ -235,15 +315,10 @@ class _Tip extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => Padding(
-        padding: const EdgeInsets.only(bottom: 14),
+        padding: const EdgeInsets.fromLTRB(6, 0, 6, 16),
         child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Container(
-            width: 38,
-            height: 38,
-            decoration: BoxDecoration(color: C.primary.withValues(alpha: 0.12), borderRadius: BorderRadius.circular(12)),
-            child: Icon(icon, color: C.primary, size: 20),
-          ),
-          const SizedBox(width: 12),
+          IconTile(icon),
+          const SizedBox(width: 14),
           Expanded(
             child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
               Text(title, style: Theme.of(context).textTheme.titleMedium),

@@ -21,11 +21,11 @@ export async function scanPage(id) {
   const tick = async () => {
     let s; try { s = await api('/api/scans/' + id); } catch (e) { app.innerHTML = '<div class="card">Scan not found</div>'; clearInterval(ui.pollTimer); return; }
     const st = s.status.stage;
-    if (st === 'done' && s.measurements) { if (shown !== 'done' || (s.compare.length && !shown_cmp)) { shown = 'done'; shown_cmp = s.compare.length > 0; renderResult(id, s); } if (shown_cmp) clearInterval(ui.pollTimer); return; }
+    if (st === 'done' && s.measurements) { if (shown !== 'done' || (s.compare.length && !shown_cmp)) { shown = 'done'; shown_cmp = s.compare.length > 0; renderResult(id, s); } clearInterval(ui.pollTimer); return; }
     shown = st;
     $('#sp').innerHTML = `<div class="card">${title(s.meta.name)}
       <div class="row" style="align-items:center"><div style="flex:3"><div class="bar"><i style="width:${100 * (s.status.progress || 0)}%"></i></div></div><span class="pill ${st === 'failed' ? 'bad' : 'run'}" style="flex:0">${st}</span></div>
-      <p class="small mut">${s.n_input} file(s) uploaded. ${st === 'failed' ? '<b style="color:var(--bad)">' + (s.status.error || '') + '</b>' : 'Processing takes about 2–3 min. You can close this page.'}</p>
+      <p class="small mut">${s.n_input} file(s) uploaded. ${st === 'failed' ? '<b style="color:var(--bad)">' + (s.status.error || '') + '</b>' : (s.meta.mode === 'walk' ? 'Processing takes about half a minute.' : 'Processing takes about 2–3 min.') + ' You can close this page.'}</p>
       <pre>${(s.log_tail || []).join('\n')}</pre>
       ${st === 'capturing' ? `<button id="go">Start processing</button>` : ''}
       ${st === 'failed' ? `<button class="sec" id="retry">Retry</button>` : ''}
@@ -36,11 +36,17 @@ export async function scanPage(id) {
     $('#del').onclick = async () => { if (confirm('Delete scan?')) { await fetch('/api/scans/' + id, { method: 'DELETE' }); location.hash = '/'; } };
   };
   let shown_cmp = false;
-  await tick(); ui.pollTimer = setInterval(tick, 3000);
+  ui.pollTimer = setInterval(tick, 1000); await tick();
 }
 
-function qa(m) {
+function qa(m, warning) {
   const s = m.scale || {}; const e = Math.abs(s.edge_vs_sheet_pct ?? 99);
+  if (s.vi) {  // walk-around scan: the size from the phone's motion sensors
+    // (its own +- is not shown: it said 0.5 % for an arm that was 3 % too big, because it cannot see the arm's movement)
+    const sd = s.vi.scale_sd_pct, ok = sd != null && sd < 1 && !warning;
+    return { ok, html: `<span class="pill ${ok ? 'ok' : 'run'}">${ok ? 'Size measured (motion sensors)' : 'Size not certain'}</span>
+      <span class="small mut"> ${s.vi.frames_placed} of ${s.vi.frames_total} video frames placed · ${s.sfm_images} photos</span>` };
+  }
   if (s.method === 'ar') {  // phone AR tracking (WebXR / ARKit): no card
     const ok = s.ar_scale_spread_pct < 0.8 && s.ar_frames >= 20 && s.ar_path_mm > 300;
     return { ok, html: `<span class="pill ${ok ? 'ok' : 'bad'}">${ok ? 'Scale verified (phone AR)' : 'Scale check FAILED'}</span>
@@ -62,7 +68,7 @@ function renderResult(id, s) {
   disposeResults();
   const m = s.measurements, L = m.landmarks || {};
   const f = n => `/api/scans/${id}/file/result/${n}`;
-  const q = qa(m);
+  const q = qa(m, s.warning);
   const cmpRows = s.compare.map(c => `<tr><td>${c.reference}</td><td>${fmt(c.surface_median_abs_mm, 2)}</td><td>${fmt(c.girth_mean_abs_diff_mm, 1)}</td><td>${fmt(c.girth_mean_diff_mm, 1)}</td><td>${fmt(c.zone_volume_diff_pct, 1)}%</td><td>${fmt(c.coverage_pct_within_3mm, 0)}%</td></tr>`).join('');
   $('#sp').innerHTML = `
   <div class="card">${title(s.meta.name)}${q.html}
@@ -80,6 +86,7 @@ function renderResult(id, s) {
     <label class="small mut" style="flex:0 0 auto;display:flex;gap:6px;align-items:center"><input type="checkbox" id="ph_out" checked> cut-out in red</label></div>
     <p class="small mut" id="ph_note" style="margin:6px 0 10px">Loading…</p><div class="phgrid" id="ph_grid"></div></div>
   ${warningCard(s)}
+  ${elbowCard(s.status.summary)}
   ${agreedCard(s, f)}
   <div class="card"><h2>Measurements</h2><div class="grid">
     <div class="stat"><div class="v">${fmt(L.wrist?.girth_mm)}</div><div class="k">Wrist girth (mm)</div></div>
@@ -92,7 +99,7 @@ function renderResult(id, s) {
     <div class="stat"><div class="v">${fmt(m.mesh.surface_area_cm2, 0)}</div><div class="k">Surface (cm²)</div></div></div>
     <h3>Girth profile (from fingertips)</h3><canvas id="chart"></canvas></div>
   ${s.compare.length ? `<div class="card"><h2>Accuracy vs reference scans</h2><p class="small mut">Forearm zone (wrist → +170 mm), after rigid alignment. Hand/fingers excluded because posture differs between sessions.</p>
-    <table><tr><th>Reference</th><th>Surface median |Δ| mm</th><th>Girth mean |Δ| mm</th><th>Girth bias mm</th><th>Volume Δ</th><th>Coverage</th></tr>${cmpRows}</table></div>` : '<div class="card small mut">Comparing with reference scans…</div>'}
+    <table><tr><th>Reference</th><th>Surface median |Δ| mm</th><th>Girth mean |Δ| mm</th><th>Girth bias mm</th><th>Volume Δ</th><th>Coverage</th></tr>${cmpRows}</table></div>` : ''}
   <div class="card"><h2>Export</h2><div class="row"><a class="btn sec" href="${f('limb.stl')}">STL</a><a class="btn sec" href="${f('limb.obj')}">OBJ</a><a class="btn sec" href="${f('limb.ply')}">PLY (colour)</a><a class="btn sec" href="${f('limb_surface.ply')}">Raw surface</a><a class="btn sec" href="${f('measurements.json')}">Measurements JSON</a></div></div>`;
   viewer = makeViewer($('#viewer'), { centrelineUrl: f('centreline.npy'), landmarks: L });
   viewer.setMode('colour');  // colour by default; scans without colour fall back to the shape view
@@ -121,7 +128,7 @@ function renderResult(id, s) {
 async function photos(id) {
   let r; try { r = await api(`/api/scans/${id}/photos`); } catch (e) { $('#ph_note').textContent = 'Photos not available.'; return; }
   const out = new Set(r.left_out || []);
-  const src = (n, size) => `/api/scans/${id}/photo/${n}?size=${size}&outline=${$('#ph_out').checked ? 1 : 0}`;
+  const src = (n, size) => `/api/scans/${id}/photo/${n}?size=${size}&outline=${$('#ph_out').checked ? 1 : 0}&v=2`;
   const draw = () => {
     $('#ph_note').textContent = `${r.photos.length} photos in capture order` + (out.size ? ` · ${out.size} left out of the model (crossed)` : '') + '. Tap one to enlarge.';
     $('#ph_grid').innerHTML = r.photos.map((n, i) => `<figure class="ph${out.has(n) ? ' out' : ''}" data-n="${n}"><img loading="lazy" src="${src(n, 240)}" alt=""><figcaption>${i + 1}</figcaption></figure>`).join('');
@@ -165,9 +172,20 @@ function agreedCard(s, f) {
     <table style="margin-top:10px"><tr><th>Scan</th><th>Wrist (mm)</th><th>Size vs agreed</th><th></th></tr>${rows}</table></div>`;
 }
 
-// The phone's tracking moved its own frame during the scan (server: _size_warning): the size cannot be relied on.
+// A model that was to have the elbow in it: is it there, and was it seen all round? In the app's words (result_screen.dart).
+function elbowCard(m) {
+  const [h, t] = m?.elbow === false ? ['The model ends below the elbow', 'Too little of the upper arm was in the photos. For a model with the elbow: sleeve up to the shoulder, elbow in the air, and the second round with the phone low.']
+    : m?.elbow_seen_pct < 85 ? ['Part of the elbow is a guess', `About ${100 - m.elbow_seen_pct} % of its skin, mostly the underside, was in no photo. Scan again and take the second round lower: phone below the elbow, looking up.`] : [];
+  return h ? `<div class="card" style="border-color:#d29922"><h2 style="color:#d29922">${h}</h2><p class="small">${t}</p></div>` : '';
+}
+
+// What makes the size of this scan unreliable (server: _size_warning), in the app's words (result_screen.dart).
 function warningCard(s) {
   const w = s.warning; if (!w) return '';
+  const text = {
+    moved: `The arm was still moving (about ${fmt(w.shift_mm / 10, 0)} cm) while the phone slid left and right, so the girths can be a few percent off. Rest the elbow on something, hold still, then start.`,
+    overlap: 'Two neighbouring photos of this quick scan show too little of the same arm to be matched, so the size between them rests on the phone alone. Scan again with the whole hand and forearm in view at every dot, or use a full scan.',
+  }[w.kind] || `The phone's tracking lost its place during this scan (the arm ended up ${fmt(w.shift_mm / 10, 0)} cm from where the app had placed it). Scans like this came out 4–11 % wrong in size in four of six cases. The shape can still be looked at; do not print from it.`;
   return `<div class="card" style="border-color:#d29922"><h2 style="color:#d29922">Size not reliable: scan again</h2>
-    <p class="small">The phone's tracking lost its place during this scan (the arm ended up ${fmt(w.shift_mm / 10, 0)} cm from where the app had placed it). Scans like this came out 4–11 % wrong in size in four of six cases. The shape can still be looked at; do not print from it.</p></div>`;
+    <p class="small">${text}</p></div>`;
 }

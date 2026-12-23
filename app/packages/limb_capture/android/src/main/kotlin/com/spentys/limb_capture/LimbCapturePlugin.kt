@@ -73,6 +73,39 @@ class LimbCapturePlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activi
                 views.motion = null
                 result.success(m?.stop())
             }
+            "streamStart" -> {
+                // walk-around scan: grey frames ~10 a second into `dir`
+                val dir = call.argument<String>("dir") ?: return result.error("args", "dir missing", null)
+                views.stream?.let { old -> Thread { old.stop() }.start() }
+                views.stream = FrameStream(java.io.File(dir), (1e9 / (call.argument<Double>("fps") ?: 10.0)).toLong(),
+                    call.argument<Int>("width") ?: 640)
+                result.success(null)
+            }
+            "streamStop" -> {
+                val st = views.stream ?: return result.success(null)
+                views.stream = null
+                Thread {
+                    try { st.stop() } catch (e: Exception) {}
+                    android.os.Handler(android.os.Looper.getMainLooper()).post { result.success(st.count.get()) }
+                }.start()
+            }
+            "streamRate" -> {
+                views.stream?.periodNs = (1e9 / (call.argument<Double>("fps") ?: 10.0)).toLong()
+                result.success(null)
+            }
+            "walkMode" -> {
+                views.walk = call.argument<Boolean>("on") ?: false
+                result.success(null)
+            }
+            "orientation" -> {
+                views.orientation?.stop(); views.orientation = null
+                if (call.argument<Boolean>("on") == true) {
+                    val a = activity ?: return result.error("no_activity", "no activity", null)
+                    val main = android.os.Handler(android.os.Looper.getMainLooper())
+                    views.orientation = Orientation(a) { ev -> main.post { views.sink?.success(ev) } }
+                }
+                result.success(null)
+            }
             "capture" -> {
                 val dir = call.argument<String>("dir") ?: return result.error("args", "dir missing", null)
                 val view = views.active ?: return result.error("no_view", "AR view not running", null)
@@ -143,6 +176,9 @@ class ArViewRegistry {
     @Volatile var motion: MotionLog? = null
     @Volatile var active: ArCaptureView? = null
     @Volatile var sink: EventChannel.EventSink? = null
+    @Volatile var stream: FrameStream? = null
+    @Volatile var walk = false  // photos allowed without AR tracking
+    @Volatile var orientation: Orientation? = null
     val poseStream = object : EventChannel.StreamHandler {
         override fun onListen(arguments: Any?, events: EventChannel.EventSink?) { sink = events }
         override fun onCancel(arguments: Any?) { sink = null }

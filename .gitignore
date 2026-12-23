@@ -43,3 +43,6 @@ backend/tools/test_*.py
 .DS_Store
 .idea/
 .vscode/
+
+# built from backend/limbscan/texkeep.c (python -m limbscan.gpusift --build)
+backend/limbscan/texkeep.so

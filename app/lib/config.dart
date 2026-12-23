@@ -36,6 +36,16 @@ class AppConfig {
   bool get fixedFocus => _prefs.getBool('fixedFocus') ?? false;
   Future<void> setFixedFocus(bool v) => _prefs.setBool('fixedFocus', v);
 
+  /// Quick scan: one photo at each of 8 places round the hand instead of 50+; the server fills in the shape with a
+  /// network trained on full scans (backend limbscan/fvrun.py).
+  bool get quickScan => _prefs.getBool('quickScan') ?? false;
+  Future<void> setQuickScan(bool v) => _prefs.setBool('quickScan', v);
+
+  /// The way of scanning chosen on the home screen last: 'walk' (walk-around, the standard since 22 Dec: a new key, so that
+  /// phones that had 'guided' stored from before start with it too) or 'guided' (dots round the hand, AR).
+  String get scanMode => _prefs.getString('scanWay') ?? 'walk';
+  Future<void> setScanMode(String v) => _prefs.setString('scanWay', v);
+
   bool get voice => _prefs.getBool('voice') ?? true;
   Future<void> setVoice(bool v) => _prefs.setBool('voice', v);
 }

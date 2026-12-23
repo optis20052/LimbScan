@@ -79,7 +79,7 @@ def recover_ar(rec, metas, log=print, min_frames=12, local=None):
     src, dst, names = [], [], []
     for im in rec.images.values():
         m = metas.get(im.name)
-        if m is None:
+        if m is None or not ('pose' in m or 'matrix' in m):
             continue
         src.append(im.cam_from_world().inverse().translation)
         dst.append(ar_position_mm(m))

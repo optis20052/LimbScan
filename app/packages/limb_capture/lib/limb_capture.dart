@@ -100,11 +100,17 @@ class CapturedFrame {
         k = _vec(m['K']),
         sharpness = (m['sharpness'] as num).toDouble(),
         t = m['t'] as int,
+        tNs = m['t_ns'] as int?,
+        tracking = m['tracking'] as bool? ?? true,
         source = m['src'] as String,
         focus = (m['focus'] as num?)?.toDouble(),
         afState = m['afState'] as int?,
         focusCal = m['focusCal'] as int?,
         focusMin = (m['focusMin'] as num?)?.toDouble(),
+        sensorTs = m['sensor_ts'] as int?,
+        exposureNs = m['exposure_ns'] as int?,
+        skewNs = m['skew_ns'] as int?,
+        timestampSource = m['timestampSource'] as int?,
         seg = m['seg'] == null ? null : Map<String, Object>.from(m['seg'] as Map);
 
   final String path;
@@ -114,19 +120,26 @@ class CapturedFrame {
   final List<double> k; // fx, fy, cx, cy in pixels of the stored (portrait) JPEG
   final double sharpness;
   final int t;
+  final int? tNs; // capture time on the motion sensors' clock (ns): places the photo on the gyro / accelerometer log
+  final bool tracking; // AR tracking was good when taken (walk-around photos may be taken without)
   final String source; // arcore | arkit
   final double? focus; // where the lens is focused, dioptres (1/m)
   final int? afState; // the camera's autofocus state for this frame
   final int? focusCal; // how far the phone trusts `focus`: 0 uncalibrated, 1 approximate, 2 calibrated
   final double? focusMin; // nearest focus of the lens, dioptres
+  final int? sensorTs; // the camera's own capture time (ns): ARCore's t_ns wanders by up to 20 ms against it
+  final int? exposureNs; // exposure time (ns): the photo's moment is mid-exposure, mid-readout, not tNs
+  final int? skewNs; // rolling-shutter readout, first row to last (ns)
+  final int? timestampSource; // 1: camera and motion sensors share one clock; 0: unknown
   /// How the server should cut the limb out of this photo ({mode: auto, seed: [x, y]}: a point on the limb, 0..1 of
   /// the stored image). Set by the app from the placed arm cylinder; null = server default (skin).
   Map<String, Object>? seg;
 
   /// JSON sent with the upload (same fields the LimbScan server reads from WebXR captures).
   Map<String, Object> toMeta() =>
-      {'pose': pose, 'K': k, 'w': width, 'h': height, 't': t, 'src': source, 'seg': ?seg,
-       'focus': ?focus, 'afState': ?afState, 'focusCal': ?focusCal, 'focusMin': ?focusMin};
+      {'pose': pose, 'K': k, 'w': width, 'h': height, 't': t, 't_ns': ?tNs, 'src': source, 'seg': ?seg,
+       'focus': ?focus, 'afState': ?afState, 'focusCal': ?focusCal, 'focusMin': ?focusMin,
+       'sensor_ts': ?sensorTs, 'exposure_ns': ?exposureNs, 'skew_ns': ?skewNs, 'timestampSource': ?timestampSource};
 }
 
 List<double> _vec(Object? v) => (v as List).map((e) => (e as num).toDouble()).toList();
@@ -194,6 +207,25 @@ class LimbCapture {
   static Future<void> motionStart(String path) => _call<Object?>('motionStart', {'path': path});
   static Future<String?> motionStop() => _call<String>('motionStop');
 
+  /// Walk-around scan: small grey camera frames (~[fps] a second) into [dir], each named by its time on the motion
+  /// sensors' clock, until [streamStop], which waits for the last ones and returns how many were written.
+  static Future<void> streamStart(String dir, {double fps = 10, int width = 640}) =>
+      _call<Object?>('streamStart', {'dir': dir, 'fps': fps, 'width': width});
+  static Future<int> streamStop() async => (await _call<int>('streamStop')) ?? 0;
+
+  /// Changes the stream's frames per second while it runs.
+  static Future<void> streamRate(double fps) => _call<Object?>('streamRate', {'fps': fps});
+
+  /// Walk-around scan: photos allowed when AR tracking is not good (the size comes from the motion sensors).
+  static Future<void> walkMode(bool on) => _call<Object?>('walkMode', {'on': on});
+
+  /// Which way the camera looks, from the phone's gyro + gravity alone ([orientations], ~30 Hz) while on.
+  static Future<void> orientation(bool on) => _call<Object?>('orientation', {'on': on});
+  static Stream<Orient> get orientations => _orient ??= _events
+      .where((e) => e is Map && e['type'] == 'orient')
+      .map((e) => Orient.fromMap(e as Map));
+  static Stream<Orient>? _orient;
+
   static Future<void> setTorch(bool on) => _call<Object?>('setTorch', {'on': on});
 
   /// Start following (cutting out) the object at this screen point (0..1 of the view): results on [limbs].
@@ -246,6 +278,21 @@ class LimbCapture {
   static Stream<String> get errors => _events
       .where((e) => e is Map && e['type'] == 'error')
       .map((e) => (e as Map)['message'] as String);
+}
+
+/// The camera's viewing direction from the phone's rotation sensor (world frame, z up; heading drifts slowly).
+class Orient {
+  Orient.fromMap(Map m)
+      : fwd = _vec(m['fwd']),
+        up = _vec(m['up']),
+        rate = (m['rate'] as num).toDouble(),
+        shake = (m['shake'] as num?)?.toDouble() ?? 0,
+        t = m['t'] as int;
+  final List<double> fwd; // where the back camera looks (unit)
+  final List<double> up; // the top edge of the phone (unit)
+  final double rate; // how fast the phone turns, rad/s (smoothed)
+  final double shake; // how hard the phone is being moved: acceleration without gravity, m/s2 (~0.5 s rms)
+  final int t; // ns, motion sensors' clock
 }
 
 /// The live AR camera preview. It owns the native AR session: put it on screen to start tracking.

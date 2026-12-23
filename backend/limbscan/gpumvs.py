@@ -209,8 +209,8 @@ __kernel void upsample(image2d_t ref, image2d_t s0, image2d_t s1, image2d_t s2, 
 
 
 def _read_workspace(dense):
-    import pycolmap
-    rec = pycolmap.Reconstruction(Path(dense) / 'sparse')
+    from .models import read
+    rec = read(Path(dense) / 'sparse')  # (read once: postprocess reads the same cameras next)
     views = []
     for im in sorted(rec.images.values(), key=lambda i: i.name):
         cam = rec.cameras[im.camera_id]
@@ -355,12 +355,13 @@ def densify(dense, log=print, seed=12345):
     del keep
     t_dm = time.time() - t0 - t_load
     t1 = time.time()
-    P, Ccol = _fuse(views, nbrs, depth, normal, cols)
+    P, Ccol = _fuse(views, nbrs, depth, normal, cols)  # Ccol: the colour, and which way the skin faces
     t_fuse = time.time() - t1
     n_fused = len(P)
     P, Ccol = _voxel_merge(P, Ccol, VOXEL)  # the same skin seen in many photos: merge duplicates (post uses 0.7 mm)
     pc = o3d.geometry.PointCloud(o3d.utility.Vector3dVector(P))
-    pc.colors = o3d.utility.Vector3dVector(Ccol[:, ::-1] / 255.0)
+    pc.colors = o3d.utility.Vector3dVector(Ccol[:, 2::-1] / 255.0)
+    pc.normals = o3d.utility.Vector3dVector(Ccol[:, 3:])  # towards the photos that saw it: which side is out is known
     o3d.io.write_point_cloud(str(dense / 'scene_dense.ply'), pc)
     log(f'[gpu-mvs] {dev.name.strip()}: {len(views)} depth maps in {t_dm:.1f}s (load {t_load:.1f}s), '
         f'{n_fused} fused points -> {len(P)} (fusion {t_fuse:.1f}s, build {t_build:.1f}s), total {time.time() - t0:.1f}s')
@@ -441,7 +442,7 @@ def _fuse_one(r, views, nbrs, depth, normal, cols):
             acc[good] += Xjw[good]
             cnt[good] += 1
         keep = cnt >= 1 + MIN_AGREE
-        return acc[keep] / cnt[keep][:, None], cols[r][ys[keep], xs[keep]].astype(np.float64)
+        return acc[keep] / cnt[keep][:, None], np.c_[cols[r][ys[keep], xs[keep]].astype(np.float64), Nw[keep]]
 
 
 def _gpu():

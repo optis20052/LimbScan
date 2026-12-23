@@ -7,6 +7,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:limbscan/capture/capture_env.dart';
 import 'package:limbscan/config.dart';
 import 'package:limbscan/screens/capture_screen.dart';
+import 'package:limbscan/theme.dart';
 import 'package:limbscan/trace/trace.dart';
 import 'package:limbscan/trace/trace_codec.dart';
 import 'package:limbscan/util/app_clock.dart';
@@ -185,8 +186,10 @@ class ReplayReport {
 }
 
 
-/// Replays [t] in [tester]. [settings] override the recorded hand/pose/voice.
-Future<ReplayReport> replay(WidgetTester tester, TraceFile t, {Map<String, Object> settings = const {}}) async {
+/// Replays [t] in [tester]. [settings] override the recorded hand/pose/voice; [look] is called after every event with
+/// the time (ms), to look at the screen.
+Future<ReplayReport> replay(WidgetTester tester, TraceFile t,
+    {Map<String, Object> settings = const {}, Future<void> Function(int ms)? look}) async {
   final meta = t.meta;
   SharedPreferences.setMockInitialValues({
     'server': 'http://replay.invalid',
@@ -212,6 +215,8 @@ Future<ReplayReport> replay(WidgetTester tester, TraceFile t, {Map<String, Objec
   final trace = _MemoryTrace(start);
   try {
     await tester.pumpWidget(MaterialApp(
+      debugShowCheckedModeBanner: false,
+      theme: buildTheme(),
       home: CaptureScreen(
         config: config,
         env: CaptureEnv(api: api, trace: trace, tempDir: () async => '/replay', makeDir: (_) async {}),
@@ -229,6 +234,7 @@ Future<ReplayReport> replay(WidgetTester tester, TraceFile t, {Map<String, Objec
       if (e['type'] == 'pose') calls.pose = e;
       await messenger.handlePlatformMessage(
           'limb_capture/pose', const StandardMethodCodec().encodeSuccessEnvelope(e), (_) {});
+      await look?.call(at);
     }
     // the rest of the session (and a little after: the size shot, the upload)
     final tail = t.lastW - t.t0 - at;

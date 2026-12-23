@@ -55,9 +55,48 @@ def triangulate(rays, tol=0.02):
     `tol` (same unit as the rays' origins) of (another hand in some photos, a wrong detection), refine on those. (point, inliers) or None."""
     if len(rays) < 4:
         return None
-    best, best_in = None, []
     n = len(rays)
     step = max(1, n // 25)
+    try:
+        return _triangulate_all(rays, tol, step)
+    except np.linalg.LinAlgError:
+        return _triangulate_loop(rays, tol, step)
+
+
+def _triangulate_all(rays, tol, step):
+    """triangulate with every pair's meeting point and inlier count worked out at once (~400 pairs x ~29 rays: 1 s of
+    Python a hull pass before). The winning pair - the first with the most inliers, as the loop takes it - is then
+    met and counted again by the loop's own functions, so the answer is the loop's."""
+    n = len(rays)
+    O = np.array([r[0] for r in rays], float)
+    D = np.array([r[1] for r in rays], float)
+    pi = np.concatenate([np.full(len(range(i + 1, n, step)), i) for i in range(0, n, step)]).astype(int)
+    pj = np.concatenate([np.arange(i + 1, n, step) for i in range(0, n, step)]).astype(int)
+    ok = np.abs(np.einsum('pk,pk->p', D[pi], D[pj])) <= np.cos(np.deg2rad(10))  # (nearly parallel: depth undefined)
+    pi, pj = pi[ok], pj[ok]
+    if len(pi) == 0:
+        return None
+    eye = np.eye(3)[None]
+    Mi = eye - D[pi][:, :, None] * D[pi][:, None, :]
+    Mj = eye - D[pj][:, :, None] * D[pj][:, None, :]
+    X = np.linalg.solve(Mi + Mj, (np.einsum('pij,pj->pi', Mi, O[pi]) + np.einsum('pij,pj->pi', Mj, O[pj]))[..., None])[..., 0]
+    Q = X[:, None, :] - O[None]
+    R = Q - D[None] * np.einsum('pnk,nk->pn', Q, D)[..., None]
+    cnt = (np.sqrt(np.einsum('pnk,pnk->pn', R, R)) < tol).sum(1)
+    k = int(np.argmax(cnt))
+    if cnt[k] < 4:
+        return None
+    best = _meet([rays[pi[k]], rays[pj[k]]])
+    best_in = [r for r in rays if _off(best, r) < tol]
+    if len(best_in) < 4:
+        return None
+    x = _meet(best_in)
+    return x, [r for r in rays if _off(x, r) < tol]
+
+
+def _triangulate_loop(rays, tol, step):
+    best, best_in = None, []
+    n = len(rays)
     for i in range(0, n, step):
         for j in range(i + 1, n, step):
             if abs(rays[i][1] @ rays[j][1]) > np.cos(np.deg2rad(10)):
@@ -77,13 +116,14 @@ def triangulate(rays, tol=0.02):
 
 def detect(image_dir, metas, near=None):
     """The scanned hand's 21 landmarks per photo (0..1 of the photo): {name: [[x, y], ...]}. `near`: the phone's arm
-    {a, b, r} (AR world), to pick the right hand when two are in a photo; else the biggest hand."""
+    {a, b, r} (AR world), to pick the right hand when two are in a photo; else the biggest hand. metas None: every
+    photo, posed or not (a walk-around scan's, found before its cameras are worked out: limbscan/early.py)."""
     import mediapipe as mp
     det = _detector()
     out = {}
     for p in sorted(Path(image_dir).glob('*.jpg')):
-        m = metas.get(p.name)
-        if not m or 'pose' not in m or 'K' not in m:
+        m = metas.get(p.name) if metas is not None else {}
+        if metas is not None and (not m or 'pose' not in m or 'K' not in m):
             continue
         bgr = cv2.imread(str(p))
         h, w = bgr.shape[:2]
@@ -91,7 +131,7 @@ def detect(image_dir, metas, near=None):
         if not r.hand_landmarks:
             continue
         cands = r.hand_landmarks
-        if near is not None and len(cands) > 1:
+        if near is not None and m and len(cands) > 1:
             from .segment import _image_point
             c = _image_point(m, (np.asarray(near['a']) + np.asarray(near['b'])) / 2, w, h)
             if c is not None:

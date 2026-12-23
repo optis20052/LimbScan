@@ -2,6 +2,8 @@ import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 
+import '../theme.dart';
+
 /// Sides of the arm already photographed (green) and where the phone is now (white dot).
 class CoverageRing extends StatelessWidget {
   const CoverageRing({super.key, required this.bins, required this.azimuth, required this.progress, this.size = 96});
@@ -36,7 +38,7 @@ class _RingPainter extends CustomPainter {
     final n = bins.length;
     for (var i = 0; i < n; i++) {
       final a0 = i / n * 2 * math.pi - math.pi / 2;
-      stroke.color = bins[i] > 0 ? const Color(0xF222C3A6) : const Color(0x33FFFFFF);
+      stroke.color = bins[i] > 0 ? C.good : const Color(0x33FFFFFF);
       canvas.drawArc(Rect.fromCircle(center: c, radius: r), a0 + 0.03, 2 * math.pi / n - 0.06, false, stroke);
     }
     if (azimuth != null) {

@@ -318,11 +318,13 @@ def fill_holes(m):
     return (m | (ff[1:-1, 1:-1] == 1)).astype(np.uint8)
 
 
-def build_masks(image_dir, out_sfm, out_mvs, log=print, cards=True, cached=None, seg=None):
+def build_masks(image_dir, out_sfm, out_mvs, log=print, cards=True, cached=None, seg=None, ex=None, then=None):
     """Write COLMAP feature masks (<name>.png, limb + card candidates) and MVS masks (limb). Frames where the
     card is confirmed in 3D are later excluded from stereo by the pipeline (see card_view_names).
     Runs on all cores (one segmenter per thread: identical masks). With cards=False (photos carry AR tracking,
-    so no card is needed for scale) the card search is skipped."""
+    so no card is needed for scale) the card search is skipped. ex: a thread pool to run on (its threads keep their
+    segmenters for the caller's next step), else one of its own. then: called once every photo is queued on ex (the
+    caller's next work queued behind them, on the same threads)."""
     import os
     import shutil
     from concurrent.futures import ThreadPoolExecutor
@@ -346,8 +348,14 @@ def build_masks(image_dir, out_sfm, out_mvs, log=print, cards=True, cached=None,
 
     paths = sorted(Path(image_dir).glob('*.jpg'))
     cover = {}  # share of the hand's landmarks on each cut-out (hull.py leaves out photos where fingers are missing)
-    with ThreadPoolExecutor(min(8, os.cpu_count() or 4)) as ex:
-        res = list(ex.map(one, paths))
+    if ex is not None:
+        queued = ex.map(one, paths)  # (every photo queued now; the results are waited for below)
+        if then is not None:
+            then()
+        res = list(queued)
+    else:
+        with ThreadPoolExecutor(min(8, os.cpu_count() or 4)) as own:
+            res = list(own.map(one, paths))
     import json
     (Path(out_mvs).parent / 'hand_cover.json').write_text(json.dumps(cover))
     low = sorted(n for n, c in cover.items() if c is not None and c < 0.85)

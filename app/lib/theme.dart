@@ -1,119 +1,147 @@
-import 'dart:ui';
-
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
-/// LimbScan design system: dark clinical theme, one blue primary, teal = "arm / good", amber = "attention".
+/// Spentys brand colours (the variables of spentys.com), light paper with navy text and pink for the one thing to press.
 class C {
-  static const bg = Color(0xFF0A0F1C);
-  static const surface = Color(0xFF121A2B);
-  static const surface2 = Color(0xFF1A2438);
-  static const line = Color(0xFF26324A);
-  static const text = Color(0xFFE8EEF8);
-  static const muted = Color(0xFF8A96AD);
-  static const primary = Color(0xFF3D8BFD);
-  static const teal = Color(0xFF22C3A6);
-  static const amber = Color(0xFFF5B83D);
-  static const red = Color(0xFFF2545B);
-  static const skin = Color(0xFFE9B99A);
-  static const skinLine = Color(0xFFC98D6E);
+  static const bg = Color(0xFFFAFBFC); // neutral 10
+  static const surface = Colors.white;
+  static const line = Color(0xFFD8E5EF); // neutral 20
+  static const text = Color(0xFF223750); // neutral 100
+  static const muted = Color(0xFF40546C); // neutral 80
+  static const faint = Color(0xFF6883A5); // neutral 60
+  static const deep = Color(0xFF172A41); // neutral 120: the dark panels, the camera screens
+
+  static const primary = Color(0xFFE6337C);
+  static const rose = Color(0xFFF2649E); // the pink on dark panels
+  static const blush = Color(0xFFFFF5F9);
+  static const blue = Color(0xFF6194BC);
+  static const sky = Color(0xFF8CB8DA);
+  static const ice = Color(0xFFACCEE9);
+  static const frost = Color(0xFFEFF5FA); // tiles on white
+
+  // states: the plain colour on dark and over the camera, the Text one on light surfaces
+  static const good = Color(0xFF45D09E), goodText = Color(0xFF027A48), goodSoft = Color(0xFFE8FFF7);
+  static const amber = Color(0xFFFFB938), amberText = Color(0xFF8A5500), amberSoft = Color(0xFFFFF5DF);
+  static const red = Color(0xFFE95267), redText = Color(0xFFB42318), redSoft = Color(0xFFFEF3F2);
+
+  // the drawn limbs
+  static const limb = Color(0xFFCFE2F2), limbLine = Color(0xFF6194BC);
 }
+
+/// The website's two typefaces: Clash Grotesk for headings and numbers, General Sans for everything read.
+const kDisplay = 'ClashGrotesk', kText = 'GeneralSans';
+
+TextStyle display(double size, {FontWeight weight = FontWeight.w500, Color color = C.text, double height = 1.1}) =>
+    TextStyle(fontFamily: kDisplay, fontSize: size, fontWeight: weight, color: color, height: height, letterSpacing: -0.01 * size);
 
 ThemeData buildTheme() {
   final scheme = ColorScheme.fromSeed(
     seedColor: C.primary,
-    brightness: Brightness.dark,
     primary: C.primary,
-    secondary: C.teal,
+    onPrimary: Colors.white,
+    secondary: C.blue,
     surface: C.surface,
-    error: C.red,
+    onSurface: C.text,
+    outline: C.line,
+    error: C.redText,
   );
+  final button = RoundedRectangleBorder(borderRadius: BorderRadius.circular(18));
+  const buttonText = TextStyle(fontFamily: kDisplay, fontSize: 18, fontWeight: FontWeight.w500, letterSpacing: 0.1);
+  final field = OutlineInputBorder(borderRadius: BorderRadius.circular(16), borderSide: const BorderSide(color: C.line));
   return ThemeData(
     useMaterial3: true,
     colorScheme: scheme,
+    fontFamily: kText,
     scaffoldBackgroundColor: C.bg,
-    appBarTheme: const AppBarTheme(backgroundColor: C.bg, foregroundColor: C.text, elevation: 0, centerTitle: false),
-    cardTheme: CardThemeData(
-      color: C.surface,
+    splashFactory: InkSparkle.splashFactory,
+    appBarTheme: AppBarTheme(
+      backgroundColor: C.bg,
+      foregroundColor: C.text,
       elevation: 0,
-      margin: EdgeInsets.zero,
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20), side: const BorderSide(color: C.line)),
+      scrolledUnderElevation: 0,
+      centerTitle: false,
+      titleTextStyle: display(22),
+      systemOverlayStyle: kLightBars,
     ),
     filledButtonTheme: FilledButtonThemeData(
       style: FilledButton.styleFrom(
-        minimumSize: const Size.fromHeight(56),
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-        textStyle: const TextStyle(fontSize: 17, fontWeight: FontWeight.w700),
+        minimumSize: const Size.fromHeight(58),
+        backgroundColor: C.primary,
+        foregroundColor: Colors.white,
+        disabledBackgroundColor: C.line,
+        disabledForegroundColor: C.faint,
+        shape: button,
+        textStyle: buttonText,
       ),
     ),
     outlinedButtonTheme: OutlinedButtonThemeData(
       style: OutlinedButton.styleFrom(
-        minimumSize: const Size.fromHeight(52),
+        minimumSize: const Size.fromHeight(54),
         foregroundColor: C.text,
-        side: const BorderSide(color: C.line),
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-        textStyle: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+        side: const BorderSide(color: C.sky),
+        shape: button,
+        textStyle: buttonText.copyWith(fontSize: 17),
       ),
     ),
-    textTheme: const TextTheme(
-      headlineLarge: TextStyle(fontSize: 30, fontWeight: FontWeight.w800, color: C.text, letterSpacing: -0.5),
-      headlineSmall: TextStyle(fontSize: 22, fontWeight: FontWeight.w800, color: C.text),
-      titleLarge: TextStyle(fontSize: 19, fontWeight: FontWeight.w700, color: C.text),
-      titleMedium: TextStyle(fontSize: 16, fontWeight: FontWeight.w700, color: C.text),
-      bodyLarge: TextStyle(fontSize: 16, height: 1.45, color: C.text),
-      bodyMedium: TextStyle(fontSize: 14, height: 1.4, color: C.muted),
-      labelSmall: TextStyle(fontSize: 11, fontWeight: FontWeight.w700, letterSpacing: 1.1, color: C.primary),
+    textButtonTheme: TextButtonThemeData(
+      style: TextButton.styleFrom(
+        foregroundColor: C.muted,
+        minimumSize: const Size(48, 48),
+        textStyle: const TextStyle(fontFamily: kText, fontSize: 15, fontWeight: FontWeight.w600),
+      ),
+    ),
+    dialogTheme: DialogThemeData(
+      backgroundColor: C.surface,
+      surfaceTintColor: Colors.transparent,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(28)),
+      titleTextStyle: display(23),
+      contentTextStyle: const TextStyle(fontFamily: kText, fontSize: 15.5, height: 1.45, color: C.muted),
+      actionsPadding: const EdgeInsets.fromLTRB(20, 4, 20, 18),
+    ),
+    snackBarTheme: SnackBarThemeData(
+      backgroundColor: C.deep,
+      behavior: SnackBarBehavior.floating,
+      contentTextStyle: const TextStyle(fontFamily: kText, fontSize: 15, color: Colors.white),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+    ),
+    switchTheme: SwitchThemeData(
+      thumbColor: const WidgetStatePropertyAll(Colors.white),
+      trackColor: WidgetStateProperty.resolveWith((s) => s.contains(WidgetState.selected) ? C.primary : const Color(0xFFB9CBDB)),
+      trackOutlineColor: const WidgetStatePropertyAll(Colors.transparent),
+    ),
+    progressIndicatorTheme: const ProgressIndicatorThemeData(color: C.primary),
+    textTheme: TextTheme(
+      headlineLarge: display(34, height: 1.05),
+      headlineMedium: display(28),
+      headlineSmall: display(24, height: 1.15),
+      titleLarge: display(20, height: 1.2),
+      titleMedium: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600, color: C.text, height: 1.3),
+      bodyLarge: const TextStyle(fontSize: 16, height: 1.45, color: C.text),
+      bodyMedium: const TextStyle(fontSize: 14.5, height: 1.45, color: C.muted),
+      bodySmall: const TextStyle(fontSize: 13, height: 1.4, color: C.muted),
     ),
     inputDecorationTheme: InputDecorationTheme(
       filled: true,
-      fillColor: C.surface2,
-      border: OutlineInputBorder(borderRadius: BorderRadius.circular(14), borderSide: const BorderSide(color: C.line)),
-      enabledBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(14), borderSide: const BorderSide(color: C.line)),
+      fillColor: C.bg,
+      border: field,
+      enabledBorder: field,
+      focusedBorder: field.copyWith(borderSide: const BorderSide(color: C.primary, width: 2)),
     ),
   );
 }
 
-/// Frosted panel used over the camera preview.
-class Glass extends StatelessWidget {
-  const Glass({super.key, required this.child, this.radius = 24, this.padding = const EdgeInsets.all(16)});
-  final Widget child;
-  final double radius;
-  final EdgeInsets padding;
-
-  @override
-  Widget build(BuildContext context) => ClipRRect(
-        borderRadius: BorderRadius.circular(radius),
-        child: BackdropFilter(
-          filter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
-          child: Container(
-            padding: padding,
-            decoration: BoxDecoration(
-              color: const Color(0xB30A0F1C),
-              borderRadius: BorderRadius.circular(radius),
-              border: Border.all(color: const Color(0x33FFFFFF)),
-            ),
-            child: child,
-          ),
-        ),
-      );
-}
-
-class Pill extends StatelessWidget {
-  const Pill(this.label, {super.key, this.color = C.muted, this.icon});
-  final String label;
-  final Color color;
-  final IconData? icon;
-
-  @override
-  Widget build(BuildContext context) => Container(
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-        decoration: BoxDecoration(
-          color: color.withValues(alpha: 0.14),
-          borderRadius: BorderRadius.circular(99),
-          border: Border.all(color: color.withValues(alpha: 0.45)),
-        ),
-        child: Row(mainAxisSize: MainAxisSize.min, children: [
-          if (icon != null) ...[Icon(icon, size: 14, color: color), const SizedBox(width: 5)],
-          Text(label, style: TextStyle(color: color, fontSize: 12, fontWeight: FontWeight.w700)),
-        ]),
-      );
-}
+/// Status and navigation bars: dark icons on the paper, light ones over the camera.
+const kLightBars = SystemUiOverlayStyle(
+  statusBarColor: Colors.transparent,
+  statusBarIconBrightness: Brightness.dark,
+  statusBarBrightness: Brightness.light,
+  systemNavigationBarColor: C.bg,
+  systemNavigationBarIconBrightness: Brightness.dark,
+);
+const kDarkBars = SystemUiOverlayStyle(
+  statusBarColor: Colors.transparent,
+  statusBarIconBrightness: Brightness.light,
+  statusBarBrightness: Brightness.dark,
+  systemNavigationBarColor: C.deep,
+  systemNavigationBarIconBrightness: Brightness.light,
+);

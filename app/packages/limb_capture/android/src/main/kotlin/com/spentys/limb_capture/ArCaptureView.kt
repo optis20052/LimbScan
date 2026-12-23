@@ -265,6 +265,18 @@ class ArCaptureView(private val activity: Activity, private val registry: ArView
         if (tracking == TrackingState.TRACKING) {
             registry.motion?.pose(frame.timestamp, camera.pose)
         }
+        registry.stream?.let { st ->  // walk-around scan: small grey frames for the server's own camera path
+            if (st.wants(frame.timestamp)) {
+                try {
+                    frame.acquireCameraImage().use { img ->
+                        val intr = camera.imageIntrinsics
+                        st.offer(img, frame.timestamp, intr.focalLength, intr.principalPoint, intr.imageDimensions,
+                            frameInfo(frame), lensInfo)
+                    }
+                } catch (e: NotYetAvailableException) {
+                } catch (e: Exception) { Log.w(TAG, "stream frame: $e") }
+            }
+        }
         val now = System.currentTimeMillis()
         val vp = viewProjection(camera)
         if (now - lastPoseEvent > 30) {  // ~30 Hz: guidance + AR overlays that must follow the camera smoothly
@@ -305,7 +317,11 @@ class ArCaptureView(private val activity: Activity, private val registry: ArView
         }
         val req = synchronized(this) { val r = pendingCapture; pendingCapture = null; r } ?: return
         val (dir, result) = req
-        if (tracking != TrackingState.TRACKING) { main.post { result.error("not_tracking", "AR tracking not ready", null) }; return }
+        // the walk-around scan takes its size and camera path from the photos + motion sensors, not from AR tracking
+        if (tracking != TrackingState.TRACKING && !registry.walk) {
+            main.post { result.error("not_tracking", "AR tracking not ready", null) }; return
+        }
+        val tNs = frame.timestamp  // the motion sensors' clock: places the photo on the gyro/accelerometer record
         val image = try { frame.acquireCameraImage() } catch (e: NotYetAvailableException) {
             main.post { result.error("not_ready", "camera image not ready", null) }; return
         } catch (e: Exception) { main.post { result.error("image", e.message, null) }; return }
@@ -331,7 +347,8 @@ class ArCaptureView(private val activity: Activity, private val registry: ArView
                 val map = hashMapOf<String, Any>(
                     "path" to out.path, "width" to out.width, "height" to out.height,
                     "pose" to pose.map { it.toDouble() }, "K" to k, "sharpness" to out.sharpness,
-                    "t" to now, "src" to "arcore", "cpuImage" to listOf(dims[0], dims[1])
+                    "t" to now, "t_ns" to tNs, "src" to "arcore", "cpuImage" to listOf(dims[0], dims[1]),
+                    "tracking" to (tracking == TrackingState.TRACKING)
                 )
                 if (seg != null) map["seg"] = seg
                 map["viewInImage"] = viewInImage
@@ -354,10 +371,25 @@ class ArCaptureView(private val activity: Activity, private val registry: ArView
         } catch (e: Exception) {
             Log.w(TAG, "no focus distance on this frame: $e")
         }
+        val fi = frameInfo(frame)  // (the photo's moment on the motion clock: see frames.csv)
+        if (fi.exposureNs > 0) out["exposure_ns"] = fi.exposureNs
+        if (fi.skewNs >= 0) out["skew_ns"] = fi.skewNs
+        if (fi.sensorTs > 0) out["sensor_ts"] = fi.sensorTs
         return out
     }
 
-    /** What the phone says about its focus readings: 0 uncalibrated, 1 approximate, 2 calibrated. */
+    /** Exposure start, exposure time, rolling-shutter readout and focus of this frame, as far as the phone reports them. */
+    private fun frameInfo(frame: com.google.ar.core.Frame): FrameInfo {
+        val m = try { frame.imageMetadata } catch (e: Exception) { return FrameInfo() }
+        fun long(key: Int) = try { m.getLong(key) } catch (e: Exception) { -1L }
+        val focus = try { m.getFloat(ImageMetadata.LENS_FOCUS_DISTANCE) } catch (e: Exception) { Float.NaN }
+        val af = try { m.getByte(ImageMetadata.CONTROL_AF_STATE).toInt() } catch (e: Exception) { -1 }
+        return FrameInfo(long(ImageMetadata.SENSOR_TIMESTAMP), long(ImageMetadata.SENSOR_EXPOSURE_TIME),
+            long(ImageMetadata.SENSOR_ROLLING_SHUTTER_SKEW), focus, af)
+    }
+
+    /** What the phone says about its focus readings (0 uncalibrated, 1 approximate, 2 calibrated) and its camera clock
+     *  (timestampSource 1: the same clock as the motion sensors; 0: unknown, the offset may change each session). */
     private val lensInfo: Map<String, Any> by lazy {
         val out = HashMap<String, Any>()
         try {
@@ -366,6 +398,8 @@ class ArCaptureView(private val activity: Activity, private val registry: ArView
             val K = android.hardware.camera2.CameraCharacteristics.LENS_INFO_FOCUS_DISTANCE_CALIBRATION
             c.get(K)?.let { out["focusCal"] = it }
             c.get(android.hardware.camera2.CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE)?.let { out["focusMin"] = it.toDouble() }
+            c.get(android.hardware.camera2.CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE)?.let { out["timestampSource"] = it }
+            out["cameraId"] = session!!.cameraConfig.cameraId
             Log.i(TAG, "lens: focus calibration ${out["focusCal"]}, minimum focus ${out["focusMin"]} dioptres")
         } catch (e: Exception) {
             Log.w(TAG, "no lens information: $e")

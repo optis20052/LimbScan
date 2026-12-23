@@ -1,0 +1,17 @@
+[package]
+name = "limbfast"
+version = "0.1.0"
+edition = "2021"
+description = "Hot loops of the LimbScan outline hull (carving, funnel rays, distance maps, Gaussian filters), called from Python through ctypes"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+codegen-units = 1
+lto = true
+panic = "abort"

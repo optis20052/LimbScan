@@ -2,6 +2,8 @@ import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 
+import '../theme.dart';
+
 /// Where the phone is round the hand, live, seen from above: the hand in the middle (its palm toward the bottom, the
 /// thumb on the side it is on when you face the palm: a right hand's on your right), the start zone (the thumb side,
 /// MyFit's start) in green, and a dot for the phone. Move until the dot is in the green; no outline to fit.
@@ -24,7 +26,7 @@ class _DialPainter extends CustomPainter {
   final bool left;
   final double? phi;
 
-  static const green = Color(0xFF39D98A), amber = Color(0xFFFFB020), skin = Color(0xFFE8B896);
+  static const green = C.good, amber = C.primary, skin = C.limb;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -36,7 +38,7 @@ class _DialPainter extends CustomPainter {
       return c + Offset(t * math.sin(a) * rad, math.cos(a) * rad);
     }
 
-    canvas.drawCircle(c, r + 8, Paint()..color = Colors.black.withValues(alpha: 0.5));
+    canvas.drawCircle(c, r + 8, Paint()..color = C.deep.withValues(alpha: 0.78));
     canvas.drawCircle(
         c,
         r,
@@ -60,7 +62,7 @@ class _DialPainter extends CustomPainter {
     final bar = RRect.fromRectAndRadius(Rect.fromCenter(center: c, width: r * 0.7, height: r * 0.24), Radius.circular(r * 0.12));
     canvas.drawRRect(bar, Paint()..color = skin);
     canvas.drawCircle(c + Offset(t * r * 0.36, r * 0.2), r * 0.12, Paint()..color = skin); // the thumb
-    _text(canvas, 'palm', c + Offset(0, r * 0.4), 9, Colors.white70);
+    _text(canvas, 'palm', c + Offset(0, r * 0.42), 11, Colors.white);
     // the phone
     final f = phi;
     if (f != null) {
@@ -76,14 +78,14 @@ class _DialPainter extends CustomPainter {
             ..style = PaintingStyle.stroke
             ..strokeWidth = 2);
     }
-    _text(canvas, 'dot = you', c + Offset(0, -r * 0.5), 9, Colors.white70);
+    _text(canvas, 'you: dot', c + Offset(0, -r * 0.5), 11, Colors.white);
   }
 
   void _text(Canvas canvas, String s, Offset centre, double size, Color colour, {bool bold = false}) {
     final tp = TextPainter(
       text: TextSpan(
           text: s,
-          style: TextStyle(color: colour, fontSize: size, fontWeight: bold ? FontWeight.w800 : FontWeight.w500)),
+          style: TextStyle(fontFamily: kText, color: colour, fontSize: size, fontWeight: bold ? FontWeight.w800 : FontWeight.w500)),
       textDirection: TextDirection.ltr,
     )..layout();
     tp.paint(canvas, centre - Offset(tp.width / 2, tp.height / 2));

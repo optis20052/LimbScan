@@ -1,0 +1,4 @@
+# AVX2 + FMA: both the server (i7-14700K) and the dev laptop have them; the carve's float32 sums use FMA exactly as
+# numpy's BLAS does, so the result is the same bit for bit (without the instruction mul_add is a slow library call)
+[build]
+rustflags = ["-C", "target-cpu=x86-64-v3"]

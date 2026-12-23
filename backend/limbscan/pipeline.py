@@ -6,8 +6,14 @@ input photos / video  ->  frame selection  ->  COLMAP SfM (pycolmap)  ->  ArUco 
 
 Run:  python -m limbscan.pipeline <job_dir>      (job_dir/input holds the uploaded media)
 """
-import json
 import os
+
+# pycolmap's OpenMP (GLOMAP's rotation averaging, the sparse solves): 8 threads, not all 28. A walk-around's background
+# work (early.py: the landmarks, SAM in its container) uses the CPU at the same time, and the 28 held each other up at
+# every barrier: the turns took 5-10 s instead of 0.1 (21 Dec). Read when the library loads: set before any import.
+os.environ.setdefault('OMP_NUM_THREADS', '8')
+
+import json
 import shutil
 import subprocess
 import sys
@@ -26,6 +32,10 @@ MAX_SIDE = int(os.environ.get('LIMBSCAN_MAX_SIDE', '2400'))
 TARGET_FRAMES = int(os.environ.get('LIMBSCAN_TARGET_FRAMES', '110'))
 ARM_MODE = os.environ.get('LIMBSCAN_MODE', 'arm') == 'arm'
 SEG_SHIFT = os.environ.get('LIMBSCAN_SEG_SHIFT', '1') == '1'  # cut-out outline moved onto each photo's detected hand
+# the photo normals (MoGe, ~1 min on the GPU) started with the scan, beside the cut-outs, instead of after them: once the
+# outlines took 10 s instead of 40 the shape step waited for them (17 Dec: 20 s)
+MOGE_EARLY = os.environ.get('LIMBSCAN_MOGE_EARLY', '1') == '1'
+MOGE_PRESTART = os.environ.get('LIMBSCAN_MOGE_PRESTART', '1') == '1'  # walk-around: MoGe's container started with the scan
 # NVIDIA GPU present -> CUDA COLMAP (container) for features, matching and dense stereo
 USE_GPU = os.environ.get('LIMBSCAN_GPU', 'auto') == '1' or (os.environ.get('LIMBSCAN_GPU', 'auto') == 'auto' and shutil.which('nvidia-smi') is not None)
 COLMAP_IMAGE = os.environ.get('LIMBSCAN_COLMAP_IMAGE', 'docker.io/colmap/colmap:latest')  # 'arm': reconstruct from the limb only; 'scene': whole scene
@@ -167,7 +177,10 @@ def prepare_frames(job):
             cv2.imwrite(str(out / f'v{vi}_{n:04d}.jpg'), _resize_max(img, MAX_SIDE), [cv2.IMWRITE_JPEG_QUALITY, 95])
             n += 1
         shutil.rmtree(tmp)
-    if n < 15:
+    meta = json.loads((job.root / 'meta.json').read_text()) if (job.root / 'meta.json').exists() else {}
+    if meta.get('quick') and n < 4:  # a quick scan: about 8 photos (limbscan/fvrun.py)
+        raise RuntimeError(f'Only {n} usable photos; a quick scan needs its 8.')
+    if not meta.get('quick') and n < 15:
         raise RuntimeError(f'Only {n} usable images; need at least 15 (ideally 60-120).')
     # drop only grossly blurred photos (relative to the set); low-texture views are not blur
     paths = sorted(out.glob('*.jpg'))
@@ -185,11 +198,21 @@ def run_sfm(job, image_dir, mask_dir=None, mapper=None):
     """Camera poses. With mask_dir, features come only from the limb (+ calibration card), so the pose is
     relative to the limb and the limb may sway relative to the room."""
     import pycolmap
+    from .frames import settle_eigen
+    settle_eigen()
     ws = job.root / 'colmap'
     ws.mkdir(exist_ok=True)
     db = ws / 'database.db'
     if db.exists():
         db.unlink()
+    if getattr(job, 'walk', False) and not mask_dir:
+        # walk-around scan, whole photos: solved once, together with the frame stream (frames.joint_model)
+        from . import frames
+        if getattr(job, 'walk_rec', None) is None:
+            job.walk_rec = frames.joint_model(job, image_dir)
+        shutil.copy(ws / 'joint.db', db)
+        job.pieces = []
+        return pycolmap.Reconstruction(job.walk_rec)
     mapper = mapper or MAPPER
     if mapper == 'ar' and any('pose' in m for m in _ar_metas(job).values()):
         # the cameras start where the phone was, so the room cannot split the scan: its features (plenty, unlike
@@ -208,6 +231,9 @@ def run_sfm(job, image_dir, mask_dir=None, mapper=None):
         if k:
             reader.camera_params = ','.join(f'{v:.4f}' for v in (*k, 0, 0, 0, 0))
             job.log(f'[ar] initial intrinsics fx={k[0]:.1f} fy={k[1]:.1f} cx={k[2]:.1f} cy={k[3]:.1f}')
+    lens = getattr(job, 'lens', None)
+    if lens:  # walk-around scan: the lens of its first model (frames.joint_model), the same for every later one
+        reader.camera_params = ','.join(f'{v:.6f}' for v in lens)
     ext = sift_options()
     if USE_GPU:
         a = ['feature_extractor', '--database_path', _in_job(job, db), '--image_path', _in_job(job, image_dir),
@@ -226,7 +252,8 @@ def run_sfm(job, image_dir, mask_dir=None, mapper=None):
     else:
         pycolmap.extract_features(db, image_dir, camera_mode=pycolmap.CameraMode.SINGLE, reader_options=reader, extraction_options=ext)
     job.status('matching', 0.15)
-    pairs = _ar_pairs(job, db, metas) if metas and os.environ.get('LIMBSCAN_AR_PAIRS', '1') == '1' else None
+    pairs = _ar_pairs(job, db, metas) if metas and any('pose' in m for m in metas.values()) \
+        and os.environ.get('LIMBSCAN_AR_PAIRS', '1') == '1' else None
     mo = pycolmap.FeatureMatchingOptions()
     # guided (epipolar) re-matching costs 4x the matching time; with AR-chosen pairs the plain matches suffice
     mo.guided_matching = pairs is None
@@ -258,7 +285,7 @@ def run_sfm(job, image_dir, mask_dir=None, mapper=None):
     # (printed hand: 2 % too small). Always fixed when the phone sent its calibration.
     fix_k = bool(reader.camera_params) and os.environ.get('LIMBSCAN_FIX_K', '1') != '0'
     if fix_k:
-        job.log('[ar] lens fixed to the phone calibration')
+        job.log('[ar] lens fixed to the walk-around photos' if lens else '[ar] lens fixed to the phone calibration')
     if mapper == 'ar' and metas and any('pose' in m for m in metas.values()):
         maps = _ar_mapping(db, image_dir, ws / 'sparse', metas, fix_k, log=job.log)
         job.ar_mapped = True
@@ -501,10 +528,11 @@ def _ar_pairs(job, db, metas, k=12, k_side=12):
     d = pycolmap.Database.open(db)
     names = sorted(im.name for im in d.read_all_images())
     d.close()
-    names = [n for n in names if n in metas]
+    from .arscale import ar_pose
+    lost = [n for n in names if 'pose' not in metas.get(n, {}) and 'matrix' not in metas.get(n, {})]
+    names = [n for n in names if n not in lost]
     if len(names) < 20:
         return None
-    from .arscale import ar_pose
     M = [ar_pose(metas[n]) for n in names]
     C = np.array([m[:3, 3] for m in M])
     F = np.array([-m[:3, 2] for m in M])  # ARKit / ARCore cameras look down their -Z axis
@@ -526,8 +554,10 @@ def _ar_pairs(job, db, metas, k=12, k_side=12):
             if j < len(names):
                 pairs.add((i, j))
     path = job.root / 'colmap' / 'pairs.txt'
-    path.write_text('\n'.join(f'{names[a]} {names[b]}' for a, b in sorted(pairs)) + '\n')
-    job.log(f'[match] {len(pairs)} photo pairs chosen from the AR camera path (all pairs: {len(names) * (len(names) - 1) // 2})')
+    named = [(names[a], names[b]) for a, b in sorted(pairs)]
+    named += [(x, y) for i, x in enumerate(lost) for y in names + lost[i + 1:]]  # a photo without a pose: with every other
+    path.write_text('\n'.join(f'{x} {y}' for x, y in named) + '\n')
+    job.log(f'[match] {len(named)} photo pairs chosen from the camera path (all pairs: {len(names) * (len(names) - 1) // 2})')
     return path
 
 
@@ -548,7 +578,13 @@ def apply_metric(job, rec, image_dir):
             raise RuntimeError('no AR tracking data')
         # cameras placed from the phone's poses: photos and phone agree by construction, the whole path gives the scale
         s, R, t, stats = recover_ar(rec, metas, log=job.log, local=False if getattr(job, 'ar_mapped', False) else None)
-        if ROT_SCALE and not getattr(job, 'ar_mapped', False) and all('pose' in m and m.get('K') for m in metas.values()):
+        vi = any(m.get('src') == 'vi' for m in metas.values())
+        if vi:  # poses from the motion sensors: the photos' own turns, no AR lens correction (it was fitted to ARCore)
+            stats['reference'] = 'phone motion sensors (gravity)'
+            stats['vi'] = getattr(job, 'vi', None) or (json.loads((job.root / 'vi.json').read_text())
+                                                     if (job.root / 'vi.json').exists() else None)
+        if ROT_SCALE and not vi and not getattr(job, 'ar_mapped', False) \
+                and all('pose' in m and m.get('K') for m in metas.values()):
             # size corrected by how much the photos' camera turns exceed the gyro's (see arscale.rotation_ratio):
             # 16 printed-hand scans, mean size error 1.24 % -> 0.5 %, worst 4.3 % -> 1.6 %
             from .arscale import ROT_OFFSET, rotation_ratio
@@ -730,14 +766,19 @@ def run_mvs(job, image_dir, mvs_mask_dir=None, skip_images=(), card_mm=None, mod
         rec.write(model)
     pycolmap.undistort_images(dense, model, src, output_type='COLMAP', undistort_options=uo,
                               num_patch_match_src_images=12)  # GPU stereo: each depth map uses its 12 best neighbours
-    # text model for OpenMVS' COLMAP importer
-    r = pycolmap.Reconstruction(dense / 'sparse')
-    r.write_text(dense / 'sparse')
     level = int(os.environ.get('LIMBSCAN_MVS_LEVEL', '1'))
     cropped = bool(mvs_mask_dir) and os.environ.get('LIMBSCAN_MVS_CROP', '1') == '1'
+    gpu_mvs = False
+    if cropped and MVS_ENGINE != 'openmvs' and not (USE_GPU and os.environ.get('LIMBSCAN_GPU_STEREO') == '1'):
+        from . import gpumvs
+        gpu_mvs = gpumvs.available()
     if cropped:  # stereo only on the limb's bounding box, at the stereo resolution: same result, less work
-        _crop_workspace(dense, 0.5 ** level)
+        _crop_workspace(dense, 0.5 ** level, every_point=not gpu_mvs)
         job.log(f'[dense] photos cropped to the limb and scaled to {100 * 0.5 ** level:.0f}%')
+    else:
+        # text model for OpenMVS' COLMAP importer
+        r = pycolmap.Reconstruction(dense / 'sparse')
+        r.write_text(dense / 'sparse')
     job.status('dense reconstruction', 0.45)
     if USE_GPU and os.environ.get('LIMBSCAN_GPU_STEREO') == '1':  # CUDA PatchMatch (full-res, slower than OpenMVS level 1 here)
         colmap(job, ['patch_match_stereo', '--workspace_path', _in_job(job, dense), '--workspace_format', 'COLMAP',
@@ -749,7 +790,13 @@ def run_mvs(job, image_dir, mvs_mask_dir=None, skip_images=(), card_mm=None, mod
         return dense
     if cropped and MVS_ENGINE != 'openmvs':
         from . import gpumvs
-        if gpumvs.available():
+        if gpu_mvs:
+            if getattr(job, 'walk', False) and dense_name == 'dense':
+                # the camera fix's photo crops made while the GPU works out the depths (photos and cut-outs are final
+                # now; one changed later is read again), 22 Dec
+                import threading
+                from .irprep import prewarm
+                threading.Thread(target=prewarm, args=(job.root,), daemon=True).start()
             gpumvs.densify(dense, log=job.log)
             return dense
         job.log('[dense] no OpenCL GPU: using OpenMVS')
@@ -765,24 +812,60 @@ def run_mvs(job, image_dir, mvs_mask_dir=None, skip_images=(), card_mm=None, mod
     return dense
 
 
-def _crop_workspace(dense, scale):
+_OBS = np.dtype([('x', '<f8'), ('y', '<f8'), ('id', '<u8')])  # a photo's 2D point in COLMAP's images.bin
+_NO_POINT = 2 ** 64 - 1  # (its 3D point id when it has none)
+
+
+def _read_model_bin(sp):
+    """The binary model COLMAP's undistorter writes, read as it is in the files: (cameras {id: (width, height, the
+    PINHOLE fx fy cx cy)}, images [(id, (qw qx qy qz), (tx ty tz), camera id, name, 2D points as _OBS)], points
+    [(id, (x y z), (r g b), error, track rows (image id, 2D point index))]), images and points in file order: the
+    order COLMAP's write_text gives them (by id)."""
+    import struct
+    b = (sp / 'cameras.bin').read_bytes()
+    cams, o = {}, 8
+    for _ in range(struct.unpack_from('<Q', b, 0)[0]):
+        cid, model, w, h = struct.unpack_from('<IiQQ', b, o)
+        assert model == 1, model  # PINHOLE (undistorted)
+        cams[cid] = (w, h, struct.unpack_from('<4d', b, o + 24))
+        o += 56
+    assert o == len(b)
+    b = (sp / 'images.bin').read_bytes()
+    ims, o = [], 8
+    for _ in range(struct.unpack_from('<Q', b, 0)[0]):
+        iid, qw, qx, qy, qz, tx, ty, tz, cid = struct.unpack_from('<I7dI', b, o)
+        o += 64
+        e = b.index(b'\0', o)
+        name, o = b[o:e].decode(), e + 1
+        n = struct.unpack_from('<Q', b, o)[0]
+        ims.append((iid, (qw, qx, qy, qz), (tx, ty, tz), cid, name, np.frombuffer(b, _OBS, n, o + 8)))
+        o += 8 + 24 * n
+    assert o == len(b)
+    b = (sp / 'points3D.bin').read_bytes()
+    pts, o = [], 8
+    head = struct.Struct('<Q3d3BdQ')
+    for _ in range(struct.unpack_from('<Q', b, 0)[0]):
+        pid, x, y, z, r, g, bl, err, n = head.unpack_from(b, o)
+        o += head.size
+        pts.append((pid, (x, y, z), (r, g, bl), err, np.frombuffer(b, '<u4', 2 * n, o).reshape(n, 2)))
+        o += 8 * n
+    assert o == len(b)
+    return cams, ims, pts
+
+
+def _crop_workspace(dense, scale, every_point=True):
     """Crop every undistorted (background-greyed) photo of a COLMAP dense workspace to the limb's bounding box and
-    scale it, with one PINHOLE camera per photo (principal point shifted, focal scaled). Rewrites the text model
-    (2D observations moved too); binary/rig files are removed so every reader uses the cropped text model."""
+    scale it, with one PINHOLE camera per photo (principal point shifted, focal scaled). Writes the text model (2D
+    points moved too) from the undistorter's binary one, which is removed, so every reader uses the cropped text
+    model. every_point=False: only the photos' 2D points that see a 3D point are kept (~8 % of them; the tracks point
+    at their new places): what the GPU stereo, the mesh step and the colours read of the model is the same to the bit,
+    and the text is written and read ~0.3 s faster (22 Dec). OpenMVS' importer gets every point."""
     from concurrent.futures import ThreadPoolExecutor
     sp = dense / 'sparse'
-    cams = {}
-    for line in (sp / 'cameras.txt').read_text().splitlines():
-        if line.startswith('#') or not line.strip():
-            continue
-        p = line.split()
-        assert p[1] == 'PINHOLE', p[1]
-        cams[int(p[0])] = tuple(map(float, p[4:8]))
-    lines = [ln for ln in (sp / 'images.txt').read_text().splitlines() if not ln.startswith('#')]
-    heads, obs = lines[0::2], lines[1::2]
+    cams, ims, pts = _read_model_bin(sp)
 
-    def crop(h):
-        name = h.split()[9]
+    def crop(im):
+        name = im[4]
         path = dense / 'images' / name
         im = cv2.imread(str(path))
         d = np.abs(im.astype(np.int16) - 127).max(2)
@@ -802,26 +885,75 @@ def _crop_workspace(dense, scale):
         return x0, y0, c.shape[1], c.shape[0]
 
     with ThreadPoolExecutor(THREADS) as ex:
-        boxes = list(ex.map(crop, heads))
-    cl, il = [], []
-    for k, (h, ob, (x0, y0, w, hh)) in enumerate(zip(heads, obs, boxes)):
-        p = h.split()
-        fx, fy, cx, cy = cams[int(p[8])]
+        boxes = list(ex.map(crop, ims))
+    cl, il, new_index = [], [], {}
+    for k, ((iid, q, t, cid, name, ob), (x0, y0, w, hh)) in enumerate(zip(ims, boxes)):
+        fx, fy, cx, cy = cams[cid][2]
         cl.append(f'{k + 1} PINHOLE {w} {hh} {fx * scale!r} {fy * scale!r} {(cx - x0) * scale!r} {(cy - y0) * scale!r}')
-        p[8] = str(k + 1)
-        q = ob.split()
-        for j in range(0, len(q), 3):
-            q[j] = repr((float(q[j]) - x0) * scale)
-            q[j + 1] = repr((float(q[j + 1]) - y0) * scale)
-        il += [' '.join(p), ' '.join(q)]
+        # (poses, 3D points and errors as COLMAP's write_text wrote them: %.17g, the same text; the moved 2D points and
+        # cameras as repr, as before)
+        il.append(' '.join([str(iid)] + ['%.17g' % v for v in q + t] + [str(k + 1), name]))
+        if not every_point:
+            keep = ob['id'] != _NO_POINT
+            new_index[iid] = np.cumsum(keep) - 1  # (a kept 2D point's place in the image's list)
+            ob = ob[keep]
+        # (x - x0) * scale in doubles: the same numbers as before, when the text was parsed and scaled point by point
+        xs, ys = ((ob['x'] - x0) * scale).tolist(), ((ob['y'] - y0) * scale).tolist()
+        il.append(' '.join(f'{x!r} {y!r} {-1 if i == _NO_POINT else i}' for x, y, i in zip(xs, ys, ob['id'].tolist())))
+    pl = []
+    for pid, xyz, rgb, err, tr in pts:
+        if not every_point:
+            tr = np.stack([tr[:, 0], [new_index[i][j] for i, j in tr.tolist()]], 1)
+        pl.append(' '.join([str(pid)] + ['%.17g' % v for v in xyz] + [str(v) for v in rgb] + ['%.17g' % err]
+                           + [str(v) for v in tr.ravel().tolist()]))
     (sp / 'cameras.txt').write_text('\n'.join(cl) + '\n')
     (sp / 'images.txt').write_text('\n'.join(il) + '\n')
+    (sp / 'points3D.txt').write_text('\n'.join(pl) + '\n')
     for f in list(sp.glob('*.bin')) + [sp / 'rigs.txt', sp / 'frames.txt']:
         f.unlink(missing_ok=True)
 
 
+def _prefetch_imports():
+    """The libraries the later steps import, imported in a thread while the camera and size step runs (its COLMAP
+    and Rust calls let go of the GIL; checked beside a bundle adjustment, 22 Dec: neither slowed): scipy.signal 0.16 s,
+    mediapipe 0.42 s and open3d 0.29 s were otherwise imported on the scan's path."""
+    import threading
+
+    def go():
+        try:
+            import scipy.signal  # noqa: F401
+            import mediapipe  # noqa: F401
+            from mediapipe.tasks.python import vision  # noqa: F401
+            import open3d  # noqa: F401
+        except Exception:  # noqa: BLE001 (imported again where used: any error shows there)
+            pass
+        try:
+            # numba's own set-up (its compiler context and its threads, ~0.13 s) and the mesh step's compiled kernels
+            # loaded from their cache here, not on the mesh step's first call (22 Dec): tiny inputs of the very types
+            # the real calls pass (C-contiguous float64 / int64), so nothing is compiled anew
+            from . import fastgeo
+            P, nn = np.zeros((6, 3)), np.zeros((1, 6), np.int64)
+            fastgeo.robust_planes(P, nn)
+            fastgeo.quadric_offsets(P[:1].copy(), np.zeros(1, np.int64), P, nn)
+            fastgeo._propagate(np.zeros((2, 3)), np.arange(2, dtype=np.int64), np.full(2, -1, np.int64))
+        except Exception:  # noqa: BLE001 (compiled where used)
+            pass
+    threading.Thread(target=go, name='prefetch-imports', daemon=True).start()
+
+
+def _says_walk(job):
+    """meta.json marks a walk-around scan (the app's walk upload writes mode 'walk'; walkscan.is_walk's first test):
+    known before the photos are prepared, so its containers and features start earlier."""
+    try:
+        return json.loads((job.root / 'meta.json').read_text()).get('mode') == 'walk'
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
 def run(job_dir, resume=False):
     job = Job(job_dir)
+    from .frames import settle_eigen
+    settle_eigen(wait=False)  # (pycolmap's matrix blocks the same in every run: frames.settle_eigen)
     try:
         metric = job.root / 'colmap' / 'metric'
         job.pieces = []
@@ -831,15 +963,61 @@ def run(job_dir, resume=False):
             job.log('resuming from metric SfM model')
         else:
             job.status('preparing frames', 0.02)
+            said = _says_walk(job)
+            if said:
+                # a walk-around: the frames' SIFT container (~0.6 s to be ready) started before the photos are
+                # prepared, not after them: its frames were handed over ~0.5 s before it could take them (22 Dec)
+                from . import gpusift
+                gpusift.prestart(job)
             image_dir = prepare_frames(job)
             mask_dir = None
+
+            def begin():
+                # the cameras' features begun at once, beside the other containers' starts (frames.joint_begin)
+                from . import frames as _frames
+                try:
+                    job.joint_pre = _frames.joint_begin(job, image_dir)
+                except Exception:  # noqa: BLE001 (joint_model begins them itself, and the size step says what is wrong)
+                    job.joint_pre = None
+            if said:
+                begin()  # (before the size step's modules are imported below: ~0.15 s of scipy, 22 Dec)
+            from . import walkscan
+            walk = said or walkscan.is_walk(job)  # (meta.json's mode 'walk' is is_walk's first test)
+            if walk and not said:
+                # the frames' SIFT container started now, ready by the time the frames are (frames.joint_model)
+                from . import gpusift
+                gpusift.prestart(job)
+                begin()
             if ARM_MODE:
+                from . import shape as _shape
+                _shape.serve_start(job, match_first=walk)  # (the GPU steps' process set up while the cameras are worked out)
+            if walk and ARM_MODE and os.environ.get('LIMBSCAN_EARLY', '1') == '1':
+                # the hand found and tracked through the photos (GPU) while the CPU works out the cameras and the
+                # size (~25 s), on a copy of the photos as they came (limbscan/early.py). (Not the photo normals: they
+                # are of the photos steadied at the end of the size step.)
+                from . import early
+                early.start(job, image_dir)
+            if walk and ARM_MODE and MOGE_EARLY and MOGE_PRESTART and not _shape.FORM:
+                from . import fvrun
+                if not fvrun.is_quick(job, _ar_metas(job)):
+                    # MoGe's model loaded now, its normals started the moment the size step has made the photos final
+                    from . import shape as _shape
+                    _shape.normals_start(job, wait=True)
+            if walk:
+                _prefetch_imports()
+                # no trusted AR poses: metric, upright poses from the photos, the frame stream and the motion sensors
+                walkscan.vi_poses(job, image_dir)
+            if ARM_MODE:
+                from . import fvrun
+                from . import shape as _shape
+                if MOGE_EARLY and not fvrun.is_quick(job, _ar_metas(job)):
+                    _shape.normals_start(job)
                 job.status('finding the limb in each photo', 0.05)
                 for stale in ('bad_masks.json', 'masks_tracked', 'hand_cover.json'):  # from an earlier run of this scan
                     (job.root / 'colmap' / stale).unlink(missing_ok=True)
                 shutil.rmtree(job.root / 'thumbs', ignore_errors=True)  # photo previews with the old cut-outs
                 # the masked photos and stereo of a failed run: a retry with better cut-outs silently reused them
-                for stale in ('images_masked', 'dense'):
+                for stale in ('images_masked', 'dense', 'colmap/mask_unknown'):
                     shutil.rmtree(job.root / stale, ignore_errors=True)
                 from .segment import build_masks
                 from .prefetch import cached_masks
@@ -850,8 +1028,12 @@ def run(job_dir, resume=False):
                     # the arm from the hand in every photo, triangulated with the photos' AR poses: does not depend
                     # on the phone's live placement (one view cannot see the arm's tilt towards it)
                     from .handarm import arm_from_photos
+                    from .early import early_landmarks
                     try:
-                        tri, dets = arm_from_photos(image_dir, metas, near=arm, log=job.log)
+                        found = early_landmarks(job, metas, log=job.log) if arm is None else None
+                        if found is not None:  # (found in every photo: the posed ones, as detect gives them)
+                            found = {n: v for n, v in found.items() if 'pose' in metas.get(n, {}) and 'K' in metas[n]}
+                        tri, dets = arm_from_photos(image_dir, metas, near=arm, log=job.log, dets=found)
                         (job.root / 'hand_landmarks.json').write_text(json.dumps(dets))
                     except Exception as e:  # noqa: BLE001
                         job.log(f'[arm] hand triangulation failed: {e}')
@@ -891,18 +1073,41 @@ def run(job_dir, resume=False):
                 else:
                     seg_of = lambda n: _ar_metas(job).get(n, {}).get('seg')  # noqa: E731
                     cached = lambda n: cached_masks(job.root, n)  # noqa: E731
-                seg = build_masks(image_dir, job.root / 'colmap' / 'mask_sfm', job.root / 'colmap' / 'mask_mvs', log=job.log,
-                                  cards=not _ar_metas(job), cached=cached, seg=seg_of)
+                # one pool of threads for both cut-out steps: each thread's MediaPipe segmenters (made in ~35 ms,
+                # closed in 60-110 ms) serve the colour cut-outs and then SAM's clean-up, and are closed in the
+                # background afterwards, not as each step's own pool ends (22 Dec)
+                from concurrent.futures import ThreadPoolExecutor
+                seg_ex = ThreadPoolExecutor(min(8, os.cpu_count() or 4))
                 lmf = job.root / 'hand_landmarks.json'
-                if lmf.exists():
-                    # the limb tracked through the whole scan (SAM 2 video, GPU) over the colour cut-outs
-                    from . import sam
-                    if sam.video_available():
-                        try:
-                            sam.video_masks(job, image_dir, json.loads(lmf.read_text()),
-                                            job.root / 'colmap' / 'mask_mvs', log=job.log)
-                        except Exception as e:  # noqa: BLE001
-                            job.log(f'[samvideo] failed ({e}): keeping the colour cut-out')
+                classes = {}
+
+                def then():
+                    # the photos' body-part classes for SAM's clean-up queued right behind the colour cut-outs, on
+                    # the threads the last (slow, interactive) cut-outs leave idle (22 Dec)
+                    try:
+                        from . import sam
+                        if lmf.exists() and sam.video_available():
+                            classes.update(sam.prefetch_classes(image_dir, seg_ex) or {})
+                    except Exception as e:  # noqa: BLE001 (the clean-up makes them itself)
+                        job.log(f'[samvideo] body-part classes not queued ahead: {e}')
+                try:
+                    seg = build_masks(image_dir, job.root / 'colmap' / 'mask_sfm', job.root / 'colmap' / 'mask_mvs',
+                                      log=job.log, cards=not _ar_metas(job), cached=cached, seg=seg_of, ex=seg_ex,
+                                      then=then)
+                    if lmf.exists():
+                        # the limb tracked through the whole scan (SAM 2 video, GPU) over the colour cut-outs
+                        from . import sam
+                        if sam.video_available():
+                            try:
+                                from .early import early_tracking
+                                sam.video_masks(job, image_dir, json.loads(lmf.read_text()),
+                                                job.root / 'colmap' / 'mask_mvs', log=job.log,
+                                                tracked=early_tracking(job, log=job.log), ex=seg_ex,
+                                                classes=classes or None)
+                            except Exception as e:  # noqa: BLE001
+                                job.log(f'[samvideo] failed ({e}): keeping the colour cut-out')
+                finally:
+                    seg_ex.shutdown(wait=False, cancel_futures=True)  # (classes nobody waited for: not made)
                 if arm is not None and lmf.exists():
                     # the real outline of the hand and forearm (SAM 2 on the GPU) over the colour cut-out
                     from . import sam
@@ -913,13 +1118,34 @@ def run(job_dir, resume=False):
                         except Exception as e:  # noqa: BLE001
                             job.log(f'[sam] failed ({e}): keeping the colour cut-out')
                 (job.root / 'segment.json').write_text(json.dumps(seg))
+                from . import fvrun
+                if fvrun.is_quick(job, _ar_metas(job)):
+                    # a quick scan (about 8 photos): cameras from the photos' limb matches, the shape from the
+                    # network trained on full scans (limbscan/fvrun.py)
+                    if not fvrun.available():
+                        raise RuntimeError('Quick scans are not set up on this server (no network weights).')
+                    summary = fvrun.reconstruct(job, image_dir, _ar_metas(job))
+                    job.status('done', 1.0, summary=summary)
+                    return
                 # the photo normals on the GPU in the background, after the cut-outs (which use the GPU too) and while
-                # the cameras, stereo and outlines are worked out on the CPU
-                from . import shape as _shape
-                _shape.normals_start(job)
+                # the cameras, stereo and outlines are worked out on the CPU (unless MOGE_EARLY started them already)
+                if getattr(job, 'moge', None) is None:
+                    _shape.normals_start(job)
                 mask_dir = job.root / 'colmap' / 'mask_sfm'
             job.status('feature extraction', 0.12)
-            rec = run_sfm(job, image_dir, mask_dir)
+            if getattr(job, 'walk', False):
+                # a walk-around scan's cameras come from its whole photos, solved together with the size (vi_poses);
+                # the limb alone placed 5-8 of 22-31 photos in every one of them (1-2 s for nothing)
+                mask_dir = None
+            try:
+                rec = run_sfm(job, image_dir, mask_dir)
+            except RuntimeError as e:
+                if not mask_dir:
+                    raise
+                # nothing at all could be placed from the limb alone (plain plastic): the whole photos, as below
+                job.log(f'[sfm] no photo placed from the limb alone ({e}): using the whole photos')
+                mask_dir = None
+                rec = run_sfm(job, image_dir, None)
             n_in = len(list(Path(image_dir).glob('*.jpg')))
             # (only when the limb alone places too few photos: a person's arm sways a little relative to the room, which
             # the limb-only cameras follow and room-based cameras would not; a still object has no such problem)
@@ -974,6 +1200,16 @@ def run(job_dir, resume=False):
             (job.root / 'scale.json').write_text(json.dumps(scale_stats, indent=1))
         dense = job.root / 'dense'
         if not (resume and (dense / 'scene_dense.ply').exists()):
+            if getattr(job, 'walk', False) and ARM_MODE:
+                # the limb's own movement taken out of the cameras by its outlines, before anything is made from them
+                job.status('following the limb', 0.4)
+                from . import posefit
+                try:
+                    job.posefit = posefit.fit(job, log=job.log)
+                except posefit.Moved:
+                    raise
+                except Exception as e:  # noqa: BLE001 (postprocess lines the cameras up after the outline model then)
+                    job.log(f'[posefit] failed ({e}): the cameras stay')
             seg = json.loads((job.root / 'segment.json').read_text()) if (job.root / 'segment.json').exists() else {}
             skip = scale_stats.get('card_view_names', []) if scale_stats.get('mode') == 'arm' else []  # card on the limb
             card_mm = scale_stats.get('card_corners_mm') if scale_stats.get('mode') == 'arm' else None
@@ -994,6 +1230,20 @@ def run(job_dir, resume=False):
         job.log(traceback.format_exc())
         job.status('failed', 1.0, error=str(e))
         raise
+    finally:
+        from . import shape as _shape
+        _shape.serve_stop(job)
+        for k in ('moge', 'gpusift'):  # photo normals / frame SIFT nobody collected (the scan failed or stopped early)
+            p = getattr(job, k, None)
+            if p is not None and p.poll() is None:
+                p.terminate()  # (podman passes it on to the container; a kill would leave the container running)
+        p = getattr(job, 'early', None)  # the same for the hand tracking started with a walk-around scan
+        if p is not None and p.poll() is None:
+            import signal
+            try:
+                os.killpg(p.pid, signal.SIGTERM)  # (its podman too: the process group, see early.start)
+            except ProcessLookupError:
+                pass
 
 
 if __name__ == '__main__':

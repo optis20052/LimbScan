@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
 
@@ -76,9 +77,29 @@ class LimbScanApi {
 
   /// [group]: the group of an earlier scan of the same arm ("Scan the same arm again"); the server then settles one
   /// size from the scans that agree.
-  Future<String> createScan(String name, {String? group}) async {
-    final r = await _dio.post('/api/scans', data: FormData.fromMap({'name': name, 'group': ?group}));
+  /// [walk]: a walk-around scan (its files then go up with [uploadPiece]).
+  Future<String> createScan(String name, {String? group, bool quick = false, bool walk = false}) async {
+    final r = await _dio.post('/api/scans',
+        data: FormData.fromMap({'name': name, 'group': ?group, if (quick) 'quick': '1', if (walk) 'mode': 'walk'}));
     return r.data['id'] as String;
+  }
+
+  /// Files of a walk-around scan sent while it is being taken (capture/walk_upload.dart); the server knows each one's
+  /// place by its name, and one sent again replaces itself.
+  Future<void> uploadPiece(String scanId, List<File> files) async {
+    final form = FormData();
+    for (final f in files) {
+      form.files.add(MapEntry('files', await MultipartFile.fromFile(f.path, filename: f.uri.pathSegments.last)));
+    }
+    await _dio.post('/api/scans/$scanId/piece',
+        data: form, options: Options(sendTimeout: const Duration(seconds: 40), receiveTimeout: const Duration(seconds: 20)));
+  }
+
+  /// Process a walk-around scan sent in pieces. [files]: every file the phone has and its size. Returns the names of those
+  /// the server does not have whole; it has started only when there are none.
+  Future<List<String>> startWalk(String scanId, Map<String, int> files) async {
+    final r = await _dio.post('/api/scans/$scanId/start', data: FormData.fromMap({'files': jsonEncode(files)}));
+    return [for (final n in (r.data['missing'] as List?) ?? const []) '$n'];
   }
 
   /// Upload one photo with its AR metadata (pose + intrinsics). Retries on network errors.
@@ -128,13 +149,21 @@ class LimbScanApi {
   }
 
   Future<ScanStatus> status(String scanId) async {
-    final r = await _dio.get('/api/scans/$scanId');
+    // (a short wait: the result screen asks every half second, one question at a time)
+    final r = await _dio.get('/api/scans/$scanId', options: Options(receiveTimeout: const Duration(seconds: 8)));
     final s = r.data['status'] as Map<String, dynamic>;
     return ScanStatus(s['stage'] as String, ((s['progress'] as num?) ?? 0).toDouble(), s['error'] as String?,
         (r.data['n_input'] as num?)?.toInt() ?? 0,
         summary: s['summary'] as Map<String, dynamic>?, measurements: r.data['measurements'] as Map<String, dynamic>?,
         agreed: r.data['agreed'] as Map<String, dynamic>?, group: r.data['group'] as String?,
         warning: r.data['warning'] as Map<String, dynamic>?);
+  }
+
+  /// The finished model (a GLB file) for drawing it in the app.
+  Future<Uint8List> model(String scanId) async {
+    final r = await _dio.get<List<int>>('/api/scans/$scanId/file/result/limb.glb',
+        options: Options(responseType: ResponseType.bytes, receiveTimeout: const Duration(seconds: 120)));
+    return Uint8List.fromList(r.data!);
   }
 
   String fileUrl(String scanId, String name) => '${_dio.options.baseUrl}/api/scans/$scanId/file/result/$name';

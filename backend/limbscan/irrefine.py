@@ -39,16 +39,19 @@ class Views:
     def __init__(self, z, level):
         n = len(z['names'])
         s = 2 ** level
-        imgs, masks = [], []
-        for i in range(n):
+
+        def down(i):
             im = z[f'img_{i}'].astype(np.float32) / 255.0
             m = z[f'mask_{i}'].astype(np.float32) / 255.0
             h, w = m.shape
             h2, w2 = h // s, w // s
             im = im[:h2 * s, :w2 * s].reshape(h2, s, w2, s, 3).mean((1, 3))
             m = m[:h2 * s, :w2 * s].reshape(h2, s, w2, s).mean((1, 3))
-            imgs.append(im)
-            masks.append(m)
+            return im, m
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(8) as ex:  # (numpy works without the interpreter lock: the photos at once)
+            done = list(ex.map(down, range(n)))
+        imgs, masks = [d[0] for d in done], [d[1] for d in done]
         H = max(m.shape[0] for m in masks)
         W = max(m.shape[1] for m in masks)
         H, W = -(-H // 8) * 8, -(-W // 8) * 8
@@ -60,21 +63,26 @@ class Views:
             self.img[i, :, :h, :w] = torch.from_numpy(im).permute(2, 0, 1) ** 2.2  # sRGB -> linear (approx.)
             self.mask[i, :h, :w] = torch.from_numpy(m)
             self.valid[i, :h, :w] = 1
+            if f'unk_{i}' in z:  # (posefit.py: a sleeve in front of the elbow: the photo says nothing there)
+                u = z[f'unk_{i}'][:h * s, :w * s].reshape(h, s, w, s).max((1, 3))
+                self.valid[i, :h, :w][torch.from_numpy(u > 0)] = 0
         self.img, self.mask, self.valid = self.img.to(dev), self.mask.to(dev), self.valid.to(dev)
         # MoGe-2 surface normals per photo (camera frame), when computed: averaged down to this level
         self.nrm = None
         if any(f'nrm_{i}' in z for i in range(n)):
             self.nrm = torch.zeros(n, 3, H, W)
-            for i in range(n):
-                if f'nrm_{i}' not in z:
-                    continue
+
+            def nrm(i):
                 q = z[f'nrm_{i}'].astype(np.float32)
                 v = q / 127.5 - 1.0
                 v[(q == 0).all(-1)] = 0
                 h, w = v.shape[:2]
                 h2, w2 = h // s, w // s
-                v = v[:h2 * s, :w2 * s].reshape(h2, s, w2, s, 3).mean((1, 3))
-                self.nrm[i, :, :h2, :w2] = torch.from_numpy(v).permute(2, 0, 1)
+                return v[:h2 * s, :w2 * s].reshape(h2, s, w2, s, 3).mean((1, 3))
+            have = [i for i in range(n) if f'nrm_{i}' in z]
+            with ThreadPoolExecutor(8) as ex:
+                for i, v in zip(have, ex.map(nrm, have)):
+                    self.nrm[i, :, :v.shape[0], :v.shape[1]] = torch.from_numpy(v).permute(2, 0, 1)
             self.nrm = self.nrm.to(dev)
         er = 2 * max(1, 4 >> level) + 1  # mask edge pixels are uncertain: 4 px at full size
         self.inner = -tF.max_pool2d(-self.mask[:, None], er, 1, er // 2)[:, 0]

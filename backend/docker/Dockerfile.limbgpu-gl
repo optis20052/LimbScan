@@ -1,0 +1,11 @@
+# The GPU image (limbgpu) with EGL/OpenGL libraries, so nvdiffrast can draw with the GPU's own rasteriser (irshape.GL:
+# ~3x faster than its CUDA rasteriser on the shape step's many small triangles). Used when the server sets
+# LIMBSCAN_SHAPE_GL=1 and LIMBSCAN_GPU_IMAGE=limbgpu-gl. The NVIDIA EGL driver comes from the host (podman CDI);
+# the vendor file points glvnd at it.
+#   podman build -t limbgpu-gl -f docker/Dockerfile.limbgpu-gl docker/
+FROM localhost/limbgpu:latest
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libegl1 libgl1 libgles2 \
+    libegl-dev libgl-dev libgles-dev libglvnd-dev pkg-config && rm -rf /var/lib/apt/lists/*
+RUN mkdir -p /usr/share/glvnd/egl_vendor.d && printf '{"file_format_version":"1.0.0","ICD":{"library_path":"libEGL_nvidia.so.0"}}\n' \
+    > /usr/share/glvnd/egl_vendor.d/10_nvidia.json
+ENV NVIDIA_DRIVER_CAPABILITIES=all

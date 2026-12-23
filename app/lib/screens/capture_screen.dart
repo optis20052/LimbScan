@@ -8,6 +8,8 @@ import 'package:flutter_tts/flutter_tts.dart';
 import 'package:limb_capture/limb_capture.dart';
 
 import '../api/limbscan_api.dart';
+import '../brand/facets.dart';
+import '../brand/spentys.dart';
 import '../capture/ar_math.dart';
 import '../capture/capture_env.dart';
 import '../capture/arm_model.dart';
@@ -22,6 +24,7 @@ import '../widgets/arm_guide.dart';
 import '../widgets/start_dial.dart';
 import '../widgets/start_outline.dart';
 import '../widgets/limb_overlay.dart';
+import '../widgets/ui.dart';
 import 'result_screen.dart';
 
 enum Tone { good, info, warn }
@@ -173,6 +176,7 @@ class _CaptureScreenState extends State<CaptureScreen> with TickerProviderStateM
   @override
   void initState() {
     super.initState();
+    ScanArc.quick = widget.config.quickScan;
     _env; // the recorder starts before the first event
     SystemChrome.setPreferredOrientations([DeviceOrientation.portraitUp]);
     _tts.setSpeechRate(0.5);
@@ -182,7 +186,8 @@ class _CaptureScreenState extends State<CaptureScreen> with TickerProviderStateM
   Future<void> _start() async {
     _dir = '${await _env.tempDir()}/limbscan_${nowMs()}';
     try {
-      _scanId = await _api.createScan('AR scan ${DateTime.now().toString().substring(0, 16)}', group: widget.group);
+      _scanId = await _api.createScan('${ScanArc.quick ? 'Quick' : 'AR'} scan ${DateTime.now().toString().substring(0, 16)}',
+          group: widget.group, quick: ScanArc.quick);
       _uploads = UploadQueue(_api, _scanId!, onChange: () => mounted ? setState(() {}) : null);
       _trace.mark('scan', {'id': _scanId});
     } catch (e) {
@@ -1772,7 +1777,7 @@ class _CaptureScreenState extends State<CaptureScreen> with TickerProviderStateM
           ),
         if (_stage == Stage.place || _stage == Stage.confirm)
           Positioned.fill(child: IgnorePointer(child: CustomPaint(painter: _HandPainter(_handN)))),
-        if (scanning) const Positioned.fill(child: IgnorePointer(child: Center(child: _Crosshair()))),
+        if (scanning) const Positioned.fill(child: IgnorePointer(child: Center(child: AimFrame()))),
         if (scanning)
           Positioned.fill(
             child: IgnorePointer(
@@ -1800,8 +1805,10 @@ class _CaptureScreenState extends State<CaptureScreen> with TickerProviderStateM
         if (banner != null) Positioned(left: 12, right: 12, top: 12, child: _Banner(text: banner)),
       ],
     );
-    return Scaffold(
-      backgroundColor: Colors.black,
+    return AnnotatedRegion<SystemUiOverlayStyle>(
+      value: kDarkBars,
+      child: Scaffold(
+      backgroundColor: C.deep,
       body: Stack(
         children: [
           Positioned(
@@ -1809,7 +1816,7 @@ class _CaptureScreenState extends State<CaptureScreen> with TickerProviderStateM
             top: camTop,
             width: camW,
             height: camHf,
-            child: ClipRRect(borderRadius: BorderRadius.circular(18), child: camera),
+            child: ClipRRect(borderRadius: BorderRadius.circular(28), child: camera),
           ),
           Positioned(left: 12, right: 12, top: pad.top + 8, child: _topBar()),
           if (_stage != Stage.done && !_finishing)
@@ -1823,130 +1830,91 @@ class _CaptureScreenState extends State<CaptureScreen> with TickerProviderStateM
           if (_finishing) _uploadingOverlay(),
         ],
       ),
+      ),
     );
   }
 
+  /// (Its height is part of the camera frame's fixed layout: at most 68.)
   Widget _topBar() {
     final scanning = _stage == Stage.scan || _stage == Stage.done;
-    return Glass(
-      radius: 22,
-      padding: const EdgeInsets.fromLTRB(4, 4, 4, 10),
+    return SizedBox(
+      height: 64,
       child: Column(
         children: [
           Row(
             children: [
-              IconButton(onPressed: _cancel, icon: const Icon(Icons.close_rounded, color: Colors.white)),
+              CamButton(Icons.close_rounded, label: 'Close', onTap: _cancel),
+              const SizedBox(width: 10),
               Expanded(
-                child: Text(
-                  scanning ? 'Scanning' : 'Point at the hand',
-                  style: const TextStyle(color: Colors.white, fontSize: 17, fontWeight: FontWeight.w700),
-                ),
+                child: scanning
+                    ? Text('${(100 * _arc.progress).round()} %', style: display(25, color: Colors.white))
+                    : const Align(alignment: Alignment.centerLeft, child: SpentysLogo(height: 24, dark: true)),
               ),
-              if (scanning)
-                Padding(
-                  padding: const EdgeInsets.only(right: 4),
-                  child: Text(
-                    '${(100 * _arc.progress).round()}%',
-                    style: const TextStyle(color: Colors.white, fontSize: 18, fontWeight: FontWeight.w800),
-                  ),
-                ),
-              IconButton(
-                onPressed: _toggleTorch,
-                icon: Icon(
-                  _torch ? Icons.flashlight_on_rounded : Icons.flashlight_off_rounded,
-                  color: _torchLocked ? Colors.white38 : (_torch ? C.amber : Colors.white),
-                ),
+              CamButton(
+                _torch ? Icons.flashlight_on_rounded : Icons.flashlight_off_rounded,
+                label: 'Torch',
+                colour: _torchLocked ? Colors.white38 : (_torch ? C.amber : Colors.white),
+                onTap: _toggleTorch,
               ),
-              IconButton(
-                onPressed: () async {
+              const SizedBox(width: 2),
+              CamButton(
+                widget.config.voice ? Icons.volume_up_rounded : Icons.volume_off_rounded,
+                label: 'Voice',
+                onTap: () async {
                   await widget.config.setVoice(!widget.config.voice);
                   setState(() {});
                 },
-                icon: Icon(
-                  widget.config.voice ? Icons.volume_up_rounded : Icons.volume_off_rounded,
-                  color: Colors.white,
-                ),
               ),
             ],
           ),
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 14),
-            child: LinearProgressIndicator(
-              value: scanning ? _arc.progress : 0,
-              minHeight: 6,
-              borderRadius: BorderRadius.circular(4),
-              color: kGreen,
-              backgroundColor: Colors.white24,
-            ),
+          const Spacer(),
+          LinearProgressIndicator(
+            value: scanning ? _arc.progress : 0,
+            minHeight: 6,
+            borderRadius: BorderRadius.circular(3),
+            color: kGreen,
+            backgroundColor: Colors.white.withValues(alpha: 0.14),
           ),
         ],
       ),
     );
   }
 
-  /// Before scanning: tap the arm, then a short look at the placed cylinder.
+  /// Before scanning: what to do now, on a white sheet.
   Widget _placeCard() {
-    final Widget lead;
-    final String title, sub;
-    var titleColour = Colors.white;
-    switch (_stage) {
-      case Stage.fitting:
-        lead = const SizedBox(
-          width: 30,
-          height: 30,
-          child: CircularProgressIndicator(strokeWidth: 3, color: Colors.white),
-        );
-        title = 'Hand found…';
-        sub = 'Keep the phone still for a moment: the scan starts by itself.';
-      case Stage.calibrate:
-        lead = const Icon(Icons.swap_vert_rounded, color: Colors.white, size: 32);
-        title = 'Move the phone slowly toward the hand and back';
-        sub = 'About a hand\'s length, once or twice. This sets the size of the scan; the walk starts by itself.';
-      default:
-        final warn = _hint.tone == Tone.warn;
-        lead = Icon(_hint.icon, color: warn ? C.amber : Colors.white, size: 32);
-        title = _hint.text;
-        if (warn) titleColour = C.amber;
-        final how = _upright
-            ? 'Patient: hand above the head, palm forward, kept still (not turned to the phone). You: the thumb side, '
-                'the dot in the green.'
-            : 'Arm resting on the table, no watch or band on it, hand still, fingers apart if possible, the whole '
-                'hand on screen.';
-        sub = '$how It starts by itself.';
-    }
-    return Glass(
-      padding: const EdgeInsets.fromLTRB(18, 16, 14, 12),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              lead,
-              const SizedBox(width: 14),
-              Expanded(
-                child: Text(
-                  title,
-                  style: TextStyle(color: titleColour, fontSize: 21, fontWeight: FontWeight.w800, height: 1.15),
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 8),
-          Text(sub, style: TextStyle(color: Colors.white.withValues(alpha: 0.75), fontSize: 14, height: 1.3)),
-          if (_stage == Stage.calibrate) ...[
-            const SizedBox(height: 12),
-            LinearProgressIndicator(
-              value: _calProgress,
-              minHeight: 8,
-              borderRadius: BorderRadius.circular(4),
-              color: kGreen,
-              backgroundColor: Colors.white24,
-            ),
-          ],
-        ],
-      ),
-    );
+    final children = switch (_stage) {
+      Stage.fitting => const [
+        Instruction(
+          icon: Icons.back_hand_rounded,
+          mood: Mood.good,
+          lead: SizedBox.square(dimension: 48, child: Center(child: SpentysLoader(height: 40))),
+          title: 'Hand found',
+          text: 'Keep the phone still for a moment. The scan starts by itself.',
+        ),
+      ],
+      Stage.calibrate => [
+        const Instruction(
+          icon: Icons.swap_vert_rounded,
+          title: 'Move slowly toward the hand and back',
+          text: 'About a hand\'s length, once or twice. This sets the size; the walk then starts by itself.',
+        ),
+        const SizedBox(height: 14),
+        FillBar(_calProgress, colour: C.good),
+      ],
+      _ => [
+        Instruction(
+          icon: _hint.icon,
+          mood: switch (_hint.tone) { Tone.warn => Mood.warn, Tone.good => Mood.good, Tone.info => Mood.info },
+          title: _hint.text,
+          text: _upright
+              ? 'Patient: hand above the head, palm forward, still. You: on the thumb side, the dot in the green. It '
+                  'starts by itself.'
+              : 'Arm resting on the table, hand still, fingers a little apart, the whole hand on screen. It starts by '
+                  'itself.',
+        ),
+      ],
+    };
+    return CameraSheet(margin: EdgeInsets.zero, children: children);
   }
 
   Color get _toneColour => switch (_hint.tone) {
@@ -1955,97 +1923,80 @@ class _CaptureScreenState extends State<CaptureScreen> with TickerProviderStateM
     Tone.warn => C.amber,
   };
 
-  /// While scanning: only the counts and Complete, nothing that needs reading while walking.
+  /// While scanning: only the counts, nothing that needs reading while walking.
   Widget _scanCard() {
     final up = _uploads;
     final failed = (up?.failed ?? 0) > 0;
     final n = _arc.photos;
-    final muted = TextStyle(color: Colors.white.withValues(alpha: 0.7), fontSize: 14);
-    return Glass(
-      padding: const EdgeInsets.fromLTRB(16, 4, 10, 4),
-      child: SizedBox(
-        height: 44,
-        child: Row(
-          children: [
-            Text('${_arc.dotsDone}/${ScanArc.dots} dots · $n photos', style: muted),
-            const SizedBox(width: 6),
-            if (failed)
-              const Icon(Icons.cloud_off_rounded, size: 16, color: C.red)
-            else if ((up?.uploaded ?? 0) < n)
-              Icon(Icons.cloud_upload_rounded, size: 16, color: Colors.white.withValues(alpha: 0.6))
-            else if (n > 0)
-              const Icon(Icons.cloud_done_rounded, size: 16, color: kGreen),
-          ],
-        ),
+    final waiting = (up?.uploaded ?? 0) < n;
+    const small = TextStyle(color: C.ice, fontSize: 14.5, fontWeight: FontWeight.w500);
+    return Container(
+      height: 54,
+      padding: const EdgeInsets.symmetric(horizontal: 18),
+      decoration: BoxDecoration(color: const Color(0xFF223750), borderRadius: BorderRadius.circular(20)),
+      child: Row(
+        children: [
+          Text('${_arc.dotsDone}', style: display(25, color: Colors.white)),
+          Text(' of ${ScanArc.dots} dots', style: small),
+          Expanded(child: Text('$n photos', style: small, textAlign: TextAlign.end, maxLines: 1, overflow: TextOverflow.ellipsis)),
+          const SizedBox(width: 8),
+          Icon(
+            failed ? Icons.cloud_off_rounded : (waiting ? Icons.cloud_upload_rounded : Icons.cloud_done_rounded),
+            size: 19,
+            color: failed ? C.red : (waiting || n == 0 ? C.ice : kGreen),
+            semanticLabel: failed ? 'Sending failed' : (waiting ? 'Sending' : 'Sent'),
+          ),
+        ],
       ),
     );
   }
 
-  Widget _doneOverlay() {
-    final t = Theme.of(context).textTheme;
-    return Positioned.fill(
-      child: Container(
-        color: const Color(0xE60A0F1C),
-        alignment: Alignment.center,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            TweenAnimationBuilder<double>(
-              tween: Tween(begin: 0.4, end: 1),
-              duration: const Duration(milliseconds: 450),
-              curve: Curves.elasticOut,
-              builder: (_, v, child) => Transform.scale(scale: v, child: child),
-              child: Container(
-                width: 92,
-                height: 92,
-                decoration: const BoxDecoration(color: kGreen, shape: BoxShape.circle),
-                child: const Icon(Icons.check_rounded, color: Colors.white, size: 60),
-              ),
-            ),
-            const SizedBox(height: 18),
-            Text('All dots done', style: t.headlineSmall),
-            const SizedBox(height: 8),
-            Text('Hold still: measuring the size…',
-                textAlign: TextAlign.center, style: TextStyle(color: Colors.white.withValues(alpha: 0.85), fontSize: 16)),
-          ],
-        ),
+  Widget _overlay(List<Widget> children) => Positioned.fill(
+    child: Container(
+      color: C.deep.withValues(alpha: 0.94),
+      alignment: Alignment.center,
+      padding: const EdgeInsets.all(32),
+      child: Column(mainAxisSize: MainAxisSize.min, children: children),
+    ),
+  );
+
+  Widget _doneOverlay() => _overlay([
+    TweenAnimationBuilder<double>(
+      tween: Tween(begin: 0, end: 1),
+      duration: const Duration(milliseconds: 700),
+      curve: Curves.easeOutCubic,
+      builder: (_, v, _) => FacetRing(
+        value: v,
+        size: 168,
+        dark: true,
+        colour: kGreen,
+        child: Opacity(opacity: v, child: const Icon(Icons.check_rounded, color: Colors.white, size: 76)),
       ),
-    );
-  }
+    ),
+    const SizedBox(height: 26),
+    Text('All dots done', style: display(28, color: Colors.white)),
+    const SizedBox(height: 8),
+    const Text('Hold still, measuring the size', textAlign: TextAlign.center, style: TextStyle(color: C.ice, fontSize: 16.5)),
+  ]);
 
   Widget _uploadingOverlay() {
     final up = _uploads;
     final total = math.max(1, up?.queued ?? 1);
-    return Positioned.fill(
-      child: Container(
-        color: const Color(0xE60A0F1C),
-        alignment: Alignment.center,
-        padding: const EdgeInsets.all(32),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            SizedBox(
-              width: 120,
-              height: 120,
-              child: CircularProgressIndicator(
-                value: (up?.uploaded ?? 0) / total,
-                strokeWidth: 8,
-                color: kGreen,
-                backgroundColor: C.line,
-              ),
-            ),
-            const SizedBox(height: 20),
-            Text('Sending photos', style: Theme.of(context).textTheme.headlineSmall),
-            const SizedBox(height: 6),
-            Text('${up?.uploaded ?? 0} of $total', style: Theme.of(context).textTheme.bodyMedium),
-          ],
-        ),
+    return _overlay([
+      FacetRing(
+        value: (up?.uploaded ?? 0) / total,
+        size: 168,
+        dark: true,
+        child: Text('${up?.uploaded ?? 0}', style: display(46, color: Colors.white, height: 1)),
       ),
-    );
+      const SizedBox(height: 26),
+      Text('Sending the photos', style: display(28, color: Colors.white)),
+      const SizedBox(height: 8),
+      Text('${up?.uploaded ?? 0} of $total', style: const TextStyle(color: C.ice, fontSize: 16.5)),
+    ]);
   }
 }
 
-/// "Tap here": a soft pulsing ring in the middle of the screen while waiting for the tap on the arm.
 /// The hand the landmarker found, as a skeleton over the camera view while placing.
 class _HandPainter extends CustomPainter {
   _HandPainter(this.hand) : super(repaint: hand);
@@ -2077,49 +2028,6 @@ class _HandPainter extends CustomPainter {
   bool shouldRepaint(_HandPainter old) => old.hand != hand;
 }
 
-class _TapTarget extends StatefulWidget {
-  const _TapTarget();
-
-  @override
-  State<_TapTarget> createState() => _TapTargetState();
-}
-
-class _TapTargetState extends State<_TapTarget> with SingleTickerProviderStateMixin {
-  late final AnimationController _c = AnimationController(vsync: this, duration: const Duration(milliseconds: 1400))
-    ..repeat();
-
-  @override
-  void dispose() {
-    _c.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) => IgnorePointer(
-    child: AnimatedBuilder(
-      animation: _c,
-      builder: (_, _) => SizedBox(
-        width: 120,
-        height: 120,
-        child: Stack(
-          alignment: Alignment.center,
-          children: [
-            Container(
-              width: 40 + 70 * _c.value,
-              height: 40 + 70 * _c.value,
-              decoration: BoxDecoration(
-                shape: BoxShape.circle,
-                border: Border.all(color: Colors.white.withValues(alpha: 0.8 * (1 - _c.value)), width: 3),
-              ),
-            ),
-            const Icon(Icons.touch_app_rounded, color: Colors.white, size: 40),
-          ],
-        ),
-      ),
-    ),
-  );
-}
-
 /// A ring finished: a short green message at the top.
 class _Banner extends StatelessWidget {
   const _Banner({required this.text});
@@ -2133,44 +2041,16 @@ class _Banner extends StatelessWidget {
         Opacity(opacity: v, child: Transform.translate(offset: Offset(0, -12 * (1 - v)), child: child)),
     child: Container(
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-      decoration: BoxDecoration(color: kGreen, borderRadius: BorderRadius.circular(16)),
+      decoration: BoxDecoration(color: C.goodSoft, borderRadius: BorderRadius.circular(18)),
       child: Row(
         children: [
-          const Icon(Icons.check_circle_rounded, color: Colors.white),
+          const Icon(Icons.check_circle_rounded, color: C.goodText),
           const SizedBox(width: 10),
           Expanded(
-            child: Text(text, style: const TextStyle(color: Colors.white, fontSize: 17, fontWeight: FontWeight.w800)),
+            child: Text(text, style: display(18.5, color: C.goodText, height: 1.2)),
           ),
         ],
       ),
     ),
   );
-}
-
-/// The aim mark in the middle of the camera while walking: keep it on the hand.
-class _Crosshair extends StatelessWidget {
-  const _Crosshair();
-
-  @override
-  Widget build(BuildContext context) => CustomPaint(size: const Size(44, 44), painter: _CrossPainter());
-}
-
-class _CrossPainter extends CustomPainter {
-  @override
-  void paint(Canvas canvas, Size size) {
-    final p = Paint()
-      ..color = Colors.white.withValues(alpha: 0.85)
-      ..strokeWidth = 2.5
-      ..style = PaintingStyle.stroke
-      ..strokeCap = StrokeCap.round;
-    final w = size.width, h = size.height, k = w * 0.28;
-    for (final (x, y, dx, dy) in [(0.0, 0.0, 1.0, 1.0), (w, 0.0, -1.0, 1.0), (0.0, h, 1.0, -1.0), (w, h, -1.0, -1.0)]) {
-      canvas.drawLine(Offset(x, y), Offset(x + dx * k, y), p);
-      canvas.drawLine(Offset(x, y), Offset(x, y + dy * k), p);
-    }
-    canvas.drawCircle(size.center(Offset.zero), 2.5, p..style = PaintingStyle.fill);
-  }
-
-  @override
-  bool shouldRepaint(_CrossPainter old) => false;
 }

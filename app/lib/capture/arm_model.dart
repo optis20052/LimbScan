@@ -385,14 +385,22 @@ class ScanRings {
 /// patient unseen. 10 Nov: the hand beside the head blocked that side and sent the user into the patient; above the
 /// head nothing is beside it.)
 class ScanArc {
+  /// Quick scan (AppConfig.quickScan): one photo at each of 8 dots 40 degrees apart, within [quickReach] of the dot,
+  /// nothing between them. The server's few-photo reconstruction (backend limbscan/fvrun.py) matches neighbouring
+  /// photos up to ~45 degrees apart on the limb; at 55-65 (6 photos on this walk) half the scans lost a pair.
+  static bool quick = false;
+  static const quickReach = 6.0;
   static const spacing = 2.5, lift = 12.0;
   // 0..300 degrees, 48+ photos at the dots and more between, MyFit's walk: from the thumb side (the start view) across
   // the palm, round the little finger and the back to just before the head; over the head is all that is left out.
   // 3 a dot: at ~1 photo a second, 4 made the dots trail the user's walk (10 Nov, ef3d). The end is where the 240
   // walk ended (reached at ~250, 10 Nov 12:36); the 60 degrees added at the start are in front, where it is easy,
   // and they photograph the thumb side (the 240 walk from the palm: the thumb +4.9 mm, 112c)
-  static const dotStep = 20.0, dots = 16, perDot = 3;
-  static const target = dotStep * (dots - 1), maxPhotos = 140;
+  static double get dotStep => quick ? 40.0 : 20.0;
+  static int get dots => quick ? 8 : 16;
+  static int get perDot => quick ? 1 : 3;
+  static double get target => dotStep * (dots - 1);
+  static int get maxPhotos => quick ? 12 : 140;
 
   final List<Shot> shots = [];
   final List<double> _shotPositions = [];
@@ -403,7 +411,7 @@ class ScanArc {
   /// Most degrees allowed between neighbouring photos. A 17-degree hole after the first photos (taken fast, four
   /// refused as blurred) cut those photos off from the rest of the model and the size came out 10 % off (10 Nov
   /// 22:43); holes up to 13.5 degrees joined in another scan (7153, within 1-3 mm of the tape).
-  static const maxGap = 14.0;
+  static double get maxGap => quick ? double.infinity : 14.0;
 
   /// A hole the phone has stayed in this long without getting a photo is let go (the hand off screen there, the
   /// photos blurred): the walk never gets stuck on it.
@@ -500,7 +508,7 @@ class ScanArc {
   }
 
   /// Photos a dot needs. The walk starts at the first dot, so only the half of it ahead of the phone can get any.
-  static int need(int k) => k == 0 ? perDot - 1 : perDot;
+  static int need(int k) => quick ? 1 : (k == 0 ? perDot - 1 : perDot);
 
   /// Good photos taken at each dot.
   List<int> get dotCounts {
@@ -521,6 +529,7 @@ class ScanArc {
   bool dotDone(int k) {
     final c = dotCounts;
     if (c[k] >= need(k)) return true;
+    if (quick) return false; // every dot is one of the few photos: none is passed over
     if (c[k] < 1 || furthest < k * dotStep + dotStep / 2) return false;
     var sum = 0;
     for (var i = 0; i <= k; i++) {
@@ -547,7 +556,7 @@ class ScanArc {
   /// The phone has walked past an open dot: it must go back.
   bool get mustGoBack {
     final k = nextDot;
-    return walkDir != null && k != null && position > k * dotStep + 1.5 * dotStep;
+    return walkDir != null && k != null && position > k * dotStep + (quick ? quickReach + 8 : 1.5 * dotStep);
   }
 
   // before the walk has a way (the first 15 degrees): photos count by how far the phone is from the start
@@ -557,6 +566,12 @@ class ScanArc {
   /// the last one; at an open dot, a photo whenever it still needs one.
   bool wants(double el) {
     if (photos >= maxPhotos) return false;
+    if (quick) {
+      // one photo at each dot, taken at the dot (the server needs them evenly spread)
+      final k = dotAt(_dotPos);
+      return k != null && !dotDone(k) && (position - k * dotStep).abs() <= quickReach &&
+          !(startFirst && !dotDone(0) && k != 0);
+    }
     // in a hole: a photo here whenever the phone has moved on a little
     final g = gap;
     if (g != null && position > g.$1 + 1 && position < g.$2 - 1 && (_shotPos == null || (position - _shotPos!).abs() >= 1.0)) {
@@ -588,7 +603,7 @@ class ScanArc {
   double get progress => dotsDone / dots;
   /// Done when every dot is green.
   bool get complete => nextDot == null && gap == null;
-  bool get canFinish => dotsDone >= dots - 3 && photos >= 20;
+  bool get canFinish => quick ? dotsDone >= dots - 1 : dotsDone >= dots - 3 && photos >= 20;
 
   /// Start the walk again from [newOrigin] going [dir] (only before any photo: the hand turned and stayed turned).
   void restartAt(double newOrigin, int dir) {

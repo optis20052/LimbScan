@@ -1,6 +1,6 @@
 import { $, api, fmt, ui, esc, renameScan } from './common.js?v=6';
 import { S } from './sketches.js';
-import { scanPage, disposeResults } from './results.js?v=10';
+import { scanPage, disposeResults } from './results.js?v=15';
 
 const app = $('#app');
 const store = { get: k => { try { return localStorage.getItem(k); } catch (e) { return null; } }, set: (k, v) => { try { localStorage.setItem(k, v); } catch (e) { } } };
@@ -35,10 +35,22 @@ async function home() {
   $('#goar') && ($('#goar').onclick = () => { store.set('mode', 'ar'); location.hash = '/setup/0'; });
   $('#skip') && ($('#skip').onclick = e => { e.preventDefault(); store.set('mode', 'card'); STEPS = stepsList(); location.hash = '/setup/' + (STEPS.length - 1); });
   $('#file').onchange = e => uploadFiles([...e.target.files]);
-  const scans = await api('/api/scans');
+  // the list again every few seconds: a scan sent by the phone shows up, and turns ready, by itself
+  let shown = '';
+  const load = async () => {
+    const scans = await api('/api/scans').catch(() => null);
+    const now = JSON.stringify(scans && scans.map(s => [s.id, s.name, s.stage, s.summary && s.summary.wrist_girth_mm]));
+    if (!scans || now === shown || !$('#list')) return;
+    shown = now; drawList(scans);
+  };
+  ui.pollTimer = setInterval(() => { if (!document.hidden) load(); }, 3000);
+  await load();
+}
+
+function drawList(scans) {
   $('#list').innerHTML = scans.length ? scans.map(s => `
     <div class="item" data-id="${s.id}"><div><div><span class="nm">${esc(s.name)}</span> <button class="sec ren" title="Rename">✎</button></div><div class="small mut">${new Date(s.created * 1000).toLocaleString()}${s.summary ? ` · wrist ${fmt(s.summary.wrist_girth_mm)} mm` : ''}</div></div>
-    <span class="pill ${s.stage === 'done' ? 'ok' : s.stage === 'failed' ? 'bad' : 'run'}">${s.stage || '…'}</span></div>`).join('') : '<span class="mut">No scans yet.</span>';
+    <span class="pill ${s.stage === 'failed' ? 'bad' : s.stage === 'done' && !s.warning ? 'ok' : 'run'}">${s.stage === 'done' && s.warning ? 'size not certain' : s.stage || '…'}</span></div>`).join('') : '<span class="mut">No scans yet.</span>';
   document.querySelectorAll('.item').forEach(e => e.onclick = () => location.hash = '/scan/' + e.dataset.id);
   document.querySelectorAll('.item .ren').forEach(b => b.onclick = async ev => {
     ev.stopPropagation();

@@ -150,11 +150,38 @@ def _widen_convex(near, r):
     return out
 
 
-def _only_limb(m, bgr, lm):
+EDGE_STEP = 10.0  # colour step (Lab: L 0-100, a, b) over the edge of a region read as clothes or a face, less: it is the arm
+
+
+def _parted(region, rest, bgr):
+    """Is region (bool, part of a cut-out) something else than the rest of the cut-out: does the colour change where they
+    meet? The body-part segmenter often reads a hairy or dark forearm as clothes: of 155 such regions in 1479 photos of
+    74 scans (22 Dec) only 14 were clothes or a face, the others took up to half of the forearm out of the cut-out. A
+    region of the arm goes on over its edge (colour step at most 8.7), clothes and a face do not (10 to 30; the ones
+    below that were not joined to the arm at all, and go with the pieces that do not hold the hand)."""
+    ys, xs = np.nonzero(region)
+    h, w = region.shape
+    y0, y1, x0, x1 = max(0, ys.min() - 32), min(h, ys.max() + 33), max(0, xs.min() - 32), min(w, xs.max() + 33)
+    a, b = region[y0:y1:2, x0:x1:2], rest[y0:y1:2, x0:x1:2]  # (half size)
+    lab = cv2.cvtColor(cv2.resize(bgr[y0:y1, x0:x1], a.shape[::-1], interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2LAB)
+    lab = cv2.GaussianBlur(lab, (0, 0), 1.5).astype(np.float32) * [100 / 255, 1, 1]
+    inner = cv2.erode((a | b).astype(np.uint8), np.ones((5, 5), np.uint8)) > 0  # (away from the cut-out's own outline)
+    da = cv2.distanceTransform((~a).astype(np.uint8), cv2.DIST_L2, 5)
+    db = cv2.distanceTransform((~b).astype(np.uint8), cv2.DIST_L2, 5)
+    a, b = a & inner & (db > 2.5) & (db < 12), b & inner & (da > 2.5) & (da < 12)
+    if a.sum() < 12 or b.sum() < 12:
+        return True  # (they hardly touch)
+    return float(np.linalg.norm(lab[a].mean(0) - lab[b].mean(0))) >= EDGE_STEP
+
+
+def _only_limb(m, bgr, lm, classes=None):
     """The tracked cut-out of a person's limb, without what it ran onto (1 Nov, a real hand held in front of the body:
     the face, the shirt and the other hand were cut out with it in 10 of 54 photos and left lumps in the palm). Only
     the piece(s) holding the hand found in this photo are kept; face skin and clothes (the body-part segmenter) are
-    removed except around the hand itself, where a hand in front of the face stays."""
+    removed where the colour changes at their edge (_parted), except around the hand itself, where a hand in front of
+    the face stays. bgr: the photo, or a function that reads it (only needed when something is to be removed). classes:
+    the photo's segment._classes(bgr, (3, 4)), made before (prefetch_classes), else made here from bgr."""
+    photo = bgr if callable(bgr) else (lambda: bgr)
     mm = (m > 127).astype(np.uint8)
     h, w = mm.shape
     P = None
@@ -173,9 +200,9 @@ def _only_limb(m, bgr, lm):
                 big = 1 + int(np.argmax(np.bincount(lab0.ravel())[1:]))
                 if (lab0[P[:, 1].astype(int), P[:, 0].astype(int)] == big).mean() < 0.5:
                     P = None
-    if bgr is not None:
+    if classes is not None or photo() is not None:
         from .segment import _classes
-        other = _classes(bgr, (3, 4)) > 0.5  # face skin, clothes
+        other = (classes if classes is not None else _classes(photo(), (3, 4))) > 0.5  # face skin, clothes
         if P is not None and len(P) >= 5:
             near = np.zeros((h, w), np.uint8)
             r = int(0.35 * max(np.ptp(P[:, 0]), np.ptp(P[:, 1])))
@@ -185,9 +212,13 @@ def _only_limb(m, bgr, lm):
         other = cv2.morphologyEx((other & (mm > 0)).astype(np.uint8), cv2.MORPH_OPEN, np.ones((7, 7), np.uint8))
         # only large regions (a face, a shirt): small specks are the hair on a forearm read as something else
         k2, lab2, st2, _ = cv2.connectedComponentsWithStats(other, 8)
-        for i in range(1, k2):
-            if st2[i, cv2.CC_STAT_AREA] > 0.004 * h * w:
-                mm[lab2 == i] = 0
+        large = [i for i in range(1, k2) if st2[i, cv2.CC_STAT_AREA] > 0.004 * h * w]
+        if large:
+            img, rest = photo(), (mm > 0) & (other == 0)
+            for i in large:
+                region = lab2 == i
+                if img is None or _parted(region, rest, img):
+                    mm[region] = 0
     k, lab = cv2.connectedComponents(mm, connectivity=8)
     if k > 2:
         if P is not None and len(P):
@@ -201,60 +232,190 @@ def _only_limb(m, bgr, lm):
     return (mm * 255).astype(np.uint8)
 
 
+def _once(read):
+    """read() worked out at the first call and kept."""
+    got = []
+
+    def get():
+        if not got:
+            got.append(read())
+        return got[0]
+    return get
+
+
 def video_available():
     # on: 31 Oct, 5 printed-hand scans within 2 mm of the STL 93/85/92/86/93 % (colour cut-outs) -> 97/91/94/95/90 %;
     # backlit photos and a real arm in front of the body are where the colour cut-out fails and tracking does not
     return os.environ.get('LIMBSCAN_SAM_VIDEO', '1') == '1' and _gpu() and CKPT.exists()
 
 
-def video_prompts(dets, names, every=6):
+FACE_ON = 0.55  # palm width over palm length, as the photo shows them: 0.6-0.95 from the front or the back, 0.1-0.4 from the side
+
+
+def video_prompts(dets, names, every=6, size=(1080, 1920)):
     """Points on the limb in a photo every few (capture order), from the hand landmarks found in that photo: the palm's
     centre, the middle of each finger, the wrist, and the forearm continuing the hand's line past the wrist. Only
-    what the photo shows: nothing from the AR placement (it drifts)."""
-    out, last = {}, -every
-    for i, n in enumerate(names):
-        lm = dets.get(n)
-        if not lm or len(lm) < 21 or i - last < every:
-            continue
+    what the photo shows: nothing from the AR placement (it drifts). size: the photos' width and height.
+    A photo that shows the hand from the side is passed over for the nearest one (up to 3 away) that shows it face-on: from the side a
+    bent wrist takes the forearm off the hand's line, its two points landed on the table behind, and the tracker, which
+    keeps the cut-out of the photos it was given points on, had lost half of the forearm in 4 of 14 of them (three real
+    arms held up in the air, 21 Dec)."""
+    def face(lm):
+        P = np.array([p[:2] for p in lm[:21]], float) * size
+        return np.linalg.norm(P[5] - P[17]) / max(np.linalg.norm(P[0] - P[9]), 1e-6)
+
+    def points(lm):
         P = np.array([p[:2] for p in lm[:21]], float)
         pos = [P[[0, 5, 9, 13, 17]].mean(0), P[9], P[0]]
         pos += [(P[a] + P[b]) / 2 for a, b in ((5, 6), (9, 10), (13, 14), (17, 18), (2, 3))]  # finger middles
         down = P[0] - P[9]  # wrist away from the middle knuckle: along the forearm
         pos += [P[0] + k * down for k in (0.5, 1.0)]
-        pos = [p.tolist() for p in pos if 0.01 < p[0] < 0.99 and 0.01 < p[1] < 0.99]
-        if len(pos) >= 4:
-            out[n] = {'pos': pos}
-            last = i
-    return out
+        return [p.tolist() for p in pos if 0.01 < p[0] < 0.99 and 0.01 < p[1] < 0.99]
+    good = {}  # photo index: how face-on
+    for i, n in enumerate(names):
+        lm = dets.get(n)
+        if lm and len(lm) >= 21 and len(points(lm)) >= 4:
+            good[i] = face(lm)
+    out, i = {}, 0
+    while i < len(names):
+        near = [k for k in good if abs(k - i) <= 3 and names[k] not in out] if every > 3 else [k for k in good if k == i]
+        on = [k for k in near if good[k] >= FACE_ON] if every > 3 else near
+        if on:
+            k = min(on, key=lambda k: (abs(k - i), k < i))
+            out[names[k]] = {'pos': points(dets[names[k]])}
+        i += every
+    if len(out) < 3:  # (hardly a photo from the front or the back: from any side, as they come)
+        out, last = {}, -every
+        for i in sorted(good):
+            if i - last >= every:
+                out[names[i]] = {'pos': points(dets[names[i]])}
+                last = i
+    return {n: out[n] for n in names if n in out}
 
 
-def video_masks(job, image_dir, dets, out_mvs, log=print):
-    """Cut-outs of every photo by tracking the limb through the scan (samvideo.py), written over out_mvs/<stem>.png.
-    True when done."""
-    t0 = time.time()
-    names = sorted(p.name for p in Path(image_dir).glob('*.jpg'))
-    pr = video_prompts(dets, names)
-    if len(pr) < 3:
-        log(f'[samvideo] the hand was found in too few photos ({len(pr)} prompts): keeping the colour cut-out')
-        return False
-    work = job.root / 'samvideo'
+def _video_cmd(work, image_dir, wait=False):
+    """The tracker's container (samvideo.py) on the photos in image_dir, its prompts and masks in work."""
+    cache = Path.home() / '.cache' / 'lgcache'
+    return (['podman', 'run', '--rm', '--device', 'nvidia.com/gpu=all', '--security-opt', 'label=disable',
+             '-v', f'{cache}:/root/.cache', '-v', f'{CODE}:/code:ro', '-v', f'{Path(image_dir).resolve()}:/img:ro',
+             '-v', f'{Path(work).resolve()}:/work', '-v', f'{CKPT.parent}:/models:ro', '-w', '/code', SAM_IMAGE,
+             'python', 'samvideo.py'] + (['--wait'] if wait else [])
+            + ['/work/prompts.json', '/img', '/work/masks', f'/models/{CKPT.name}'])
+
+
+def video_prestart(root, image_dir):
+    """The tracker's container started ahead of its prompts (limbscan/early.py, before the landmarks): the container,
+    torch and SAM 2 with its weights on the GPU, ~3 s, set up while MediaPipe finds the hand; video_track then hands
+    it the prompts. The same tracking of the same inputs: the same masks. A Popen, or None.
+    Off unless LIMBSCAN_SAM_PRESTART=1: without it the tracking is ready by the time the colour cut-outs are done
+    (the cut-out step took 0.8-1.0 s either way, 12 runs, 22 Dec), and setting SAM up on the GPU beside the frames'
+    SIFT slowed that by 0.2-0.4 s and a 23-photo scan's cameras by 0.5 s. Worth it once those come ~1 s sooner."""
+    if not video_available() or os.environ.get('LIMBSCAN_SAM_PRESTART', '0') != '1':
+        return None
+    work = Path(root) / 'samvideo'
     shutil.rmtree(work, ignore_errors=True)
     work.mkdir()
+    with open(work / 'container.out', 'w') as out, open(work / 'container.err', 'w') as err:
+        p = subprocess.Popen(_video_cmd(work, image_dir, wait=True), stdout=out, stderr=err)
+    p.work = work
+    return p
+
+
+def _hand_over(work, obj):
+    tmp = Path(work) / 'prompts.tmp'
+    tmp.write_text(json.dumps(obj))
+    tmp.replace(Path(work) / 'prompts.json')  # (whole: the container reads it the moment it appears)
+
+
+def video_stop(pre):
+    """A prestarted tracker that is not needed after all (too few prompts, an error before them): told to stop."""
+    if pre is None or pre.poll() is not None:
+        return
+    _hand_over(pre.work, {'cancel': True})
+    try:
+        pre.wait(timeout=30)
+    except subprocess.TimeoutExpired:
+        pre.terminate()
+        try:
+            pre.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            pre.kill()
+            pre.wait()
+
+
+def video_track(root, image_dir, dets, pre=None):
+    """The GPU half of video_masks: the limb tracked through the photos (samvideo.py) into <root>/samvideo/masks, from
+    the hand landmarks alone (no cameras needed: limbscan/early.py runs it while the cameras are worked out). pre:
+    video_prestart's container, waiting for the prompts. (ok, the line to log)."""
+    t0 = time.time()
+    names = sorted(p.name for p in Path(image_dir).glob('*.jpg'))
+    # a quick scan's few photos are ~40 degrees apart: too far to track between, so every photo is prompted
+    first = cv2.imread(str(Path(image_dir) / names[0])) if names else None
+    pr = video_prompts(dets, names, every=1 if len(names) <= 16 else 6,
+                       size=first.shape[1::-1] if first is not None else (1080, 1920))
+    if len(pr) < 3:
+        video_stop(pre)
+        return False, f'[samvideo] the hand was found in too few photos ({len(pr)} prompts): keeping the colour cut-out'
+    work = Path(root) / 'samvideo'
+    if pre is not None and pre.poll() is not None:
+        pre = None  # (it stopped: a container of its own, as without it)
+    if pre is None:
+        shutil.rmtree(work, ignore_errors=True)
+        work.mkdir()
     hands = {n: [p[:2] for p in dets[n][:21]] for n in names if dets.get(n) and len(dets[n]) >= 21}
     if os.environ.get('LIMBSCAN_SAM_CROP', '1') != '1':
         hands = {}  # (no second, high-resolution pass on the hand)
-    (work / 'prompts.json').write_text(json.dumps({'frames': names, 'prompts': pr, 'hands': hands}))
-    cache = Path.home() / '.cache' / 'lgcache'
-    cmd = ['podman', 'run', '--rm', '--device', 'nvidia.com/gpu=all', '--security-opt', 'label=disable',
-           '-v', f'{cache}:/root/.cache', '-v', f'{CODE}:/code:ro', '-v', f'{Path(image_dir).resolve()}:/img:ro',
-           '-v', f'{work}:/work', '-v', f'{CKPT.parent}:/models:ro', '-w', '/code', SAM_IMAGE,
-           'python', 'samvideo.py', '/work/prompts.json', '/img', '/work/masks', f'/models/{CKPT.name}']
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
-    lines = [ln for ln in r.stdout.splitlines() if ln.startswith('[samvideo]')]
-    if r.returncode != 0 or not lines:
-        log(f'[samvideo] failed ({" | ".join((r.stdout + r.stderr).strip().splitlines()[-3:])}): keeping the colour cut-out')
+    prompts = {'frames': names, 'prompts': pr, 'hands': hands}
+    if pre is None:
+        (work / 'prompts.json').write_text(json.dumps(prompts))
+        r = subprocess.run(_video_cmd(work, image_dir), capture_output=True, text=True, timeout=600)
+        out, err, rc, how = r.stdout, r.stderr, r.returncode, 'with the start'
+    else:
+        _hand_over(work, prompts)
+        try:
+            pre.wait(timeout=600)
+        except subprocess.TimeoutExpired:
+            pre.kill()
+            pre.wait()
+        out, err = ((work / f).read_text(errors='replace') if (work / f).exists() else ''
+                    for f in ('container.out', 'container.err'))
+        rc, how = pre.returncode, 'from the prompts, set up beforehand'
+    lines = [ln for ln in out.splitlines() if ln.startswith('[samvideo]')]
+    if rc != 0 or not lines:
+        return False, (f'[samvideo] failed ({" | ".join((out + err).strip().splitlines()[-3:])}): keeping '
+                       'the colour cut-out')
+    return True, lines[-1] + f' ({time.time() - t0:.0f}s {how})'
+
+
+def prefetch_classes(image_dir, ex):
+    """_only_limb's body-part classes (face skin, clothes) of every photo in image_dir, queued on the thread pool ex:
+    {name: Future of segment._classes(photo, (3, 4)) or None}, or None (no clean-up). Queued right behind the colour
+    cut-outs on their threads, they run on the threads the cut-outs no longer need while the last ones (the slow
+    interactive cut-outs, ~0.6 s each) finish, instead of after them in SAM's clean-up (~70 ms a photo, most of it).
+    Begun beside the cut-outs on threads of their own they only slowed the cut-outs as much (22 Dec). The same arrays
+    as _only_limb's own call: checked on every photo of two scans across threads, segmenters and orders."""
+    if not CLEAN:
+        return None
+    from .segment import _classes
+
+    def one(n):
+        bgr = cv2.imread(str(Path(image_dir) / n))
+        return None if bgr is None else _classes(bgr, (3, 4))
+    return {n: ex.submit(one, n) for n in sorted(p.name for p in Path(image_dir).glob('*.jpg'))}
+
+
+def video_masks(job, image_dir, dets, out_mvs, log=print, tracked=None, ex=None, classes=None):
+    """Cut-outs of every photo by tracking the limb through the scan (samvideo.py), written over out_mvs/<stem>.png.
+    tracked: video_track's result when it ran already (limbscan/early.py). ex: a thread pool to clean them up on
+    (segment.build_masks' threads, which keep their body-part segmenters), else one of its own. classes:
+    prefetch_classes' (the photos' body-part classes, begun before). True when done."""
+    t0 = time.time()
+    names = sorted(p.name for p in Path(image_dir).glob('*.jpg'))
+    ok, line = tracked if tracked is not None else video_track(job.root, image_dir, dets)
+    log(line)
+    if not ok:
         return False
-    log(lines[-1])
+    work = job.root / 'samvideo'
     k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (GAP_PX, GAP_PX))
 
     def finish(p):
@@ -264,7 +425,14 @@ def video_masks(job, image_dir, dets, out_mvs, log=print):
             m = cv2.resize(m, old.shape[::-1], interpolation=cv2.INTER_NEAREST)
         if CLEAN:
             name = next((x for x in names if Path(x).stem == p.stem), None)
-            m = _only_limb(m, cv2.imread(str(Path(image_dir) / name)) if name else None, dets.get(name) if name else None)
+            cl = None
+            if name and classes and classes.get(name) is not None:
+                try:
+                    cl = classes[name].result()
+                except Exception:  # noqa: BLE001 (made here instead)
+                    cl = None
+            m = _only_limb(m, _once(lambda: cv2.imread(str(Path(image_dir) / name)) if name else None),
+                           dets.get(name) if name else None, classes=cl)
         if old is not None and GAP_PX > 1:
             # SAM 2's outline comes from a 256 x 256 grid (~7 px per cell on a phone photo): the narrow gaps
             # between fingers fill in, and the model grows webbing between the fingers (31 Oct printed hand).
@@ -280,8 +448,11 @@ def video_masks(job, image_dir, dets, out_mvs, log=print):
     # body-part segmenter in _only_limb keeps one instance per thread)
     from concurrent.futures import ThreadPoolExecutor
     todo = sorted((work / 'masks').glob('*.png'))
-    with ThreadPoolExecutor(max_workers=int(os.environ.get('LIMBSCAN_MASK_THREADS', '6'))) as ex:
+    if ex is not None:
         list(ex.map(finish, todo))
+    else:
+        with ThreadPoolExecutor(max_workers=int(os.environ.get('LIMBSCAN_MASK_THREADS', '6'))) as own:
+            list(own.map(finish, todo))
     n = len(todo)
     log(f'[samvideo] {n} photos cut out by tracking the limb in {time.time() - t0:.0f}s')
     if CREASE and n:

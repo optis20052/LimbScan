@@ -16,7 +16,7 @@ import uuid
 from pathlib import Path
 
 from fastapi import FastAPI, File, HTTPException, UploadFile, Form
-from fastapi.responses import FileResponse, JSONResponse, HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -98,7 +98,7 @@ def _run_job(sid):
     meta['finished'] = time.time(); (d / 'meta.json').write_text(json.dumps(meta))
     if st.get('stage') == 'done':
         _agree(meta.get('group') or sid)
-    if st.get('stage') == 'done' and os.environ.get('LIMBSCAN_GS_HOST'):
+    if st.get('stage') == 'done' and os.environ.get('LIMBSCAN_GS_HOST') and not meta.get('quick'):
         detail_q.put(d)  # palm + fingers from 2DGS on the GPU PC (~15 min): the quick result is already there
     if st.get('stage') == 'done' and os.environ.get('LIMBSCAN_AUTO_COMPARE') == '1':
         # off by default: comparing every scan with every reference keeps all CPU cores busy for minutes; run
@@ -150,10 +150,15 @@ def autostarter():
         try:
             for d in (DATA / 'scans').iterdir():
                 mo = d / 'motion.csv.gz'
-                if (d / 'status.json').exists() or not mo.exists() or time.time() - mo.stat().st_mtime < 120:
+                # (the folder's own time: when the last file came in, /piece)
+                if (d / 'status.json').exists() or not mo.exists() or \
+                        time.time() - max(mo.stat().st_mtime, d.stat().st_mtime) < 120:
                     continue
-                if not (d / 'input').is_dir() or sum(1 for _ in (d / 'input').glob('*.jpg')) < 20:
+                walk = (d / 'frames').is_dir()  # (a walk-around scan has 15 photos or more, the others 20)
+                if not (d / 'input').is_dir() or sum(1 for _ in (d / 'input').glob('*.jpg')) < (15 if walk else 20):
                     continue
+                if walk:
+                    _phone_meta(d)
                 (d / 'status.json').write_text(json.dumps({'stage': 'queued', 'progress': 0,
                                                            'position': jobs_q.qsize() + 1}))
                 print(f'[autostart] {d.name}: finished on the phone, no start received: queued', flush=True)
@@ -162,6 +167,26 @@ def autostarter():
             print(f'[autostart] {e!r}', flush=True)
 
 
+def _resume():
+    """Scans that were queued or half processed when the server last stopped (a restart, an update): queued again,
+    oldest first (else they would sit there for ever, and a start sent again only answers that they are on their way)."""
+    try:
+        scans = sorted((DATA / 'scans').iterdir())
+    except OSError:
+        return
+    for d in scans:
+        p = d / 'status.json'
+        try:
+            st = json.loads(p.read_text()) if p.exists() else None
+        except (OSError, ValueError):
+            continue
+        if st and st.get('stage') not in ('done', 'failed'):
+            print(f'[resume] {d.name}: was "{st.get("stage")}" when the server stopped: queued again', flush=True)
+            p.write_text(json.dumps({'stage': 'queued', 'progress': 0, 'position': jobs_q.qsize() + 1}))
+            jobs_q.put(d.name)
+
+
+_resume()
 threading.Thread(target=worker, daemon=True).start()
 threading.Thread(target=autostarter, daemon=True).start()
 threading.Thread(target=comparer, daemon=True).start()
@@ -195,15 +220,22 @@ def markers_pdf():
 
 
 @app.post('/api/scans')
-def create_scan(name: str = Form(''), group: str = Form('')):
+def create_scan(name: str = Form(''), group: str = Form(''), quick: str = Form(''), mode: str = Form('')):
     """group: the scans of one arm share it (the app's "Scan the same arm again" sends the first scan's); their sizes
-    are compared and one agreed size comes out (limbscan/agree.py). A scan on its own is its own group."""
+    are compared and one agreed size comes out (limbscan/agree.py). A scan on its own is its own group.
+    quick: '1' for the app's quick scan (about 8 photos; limbscan/fvrun.py).
+    mode: 'walk' for the walk-around scan (size from the motion sensors and the frame stream; limbscan/walkscan.py)."""
     sid = time.strftime('%Y%m%d-%H%M%S-') + uuid.uuid4().hex[:4]
     d = DATA / 'scans' / sid
     (d / 'input').mkdir(parents=True)
     if group and not re.fullmatch(r'[A-Za-z0-9_-]{4,64}', group):
         raise HTTPException(400, 'bad group')
-    (d / 'meta.json').write_text(json.dumps({'id': sid, 'name': name or sid, 'created': time.time(), 'group': group or sid}))
+    meta = {'id': sid, 'name': name or sid, 'created': time.time(), 'group': group or sid}
+    if quick == '1':
+        meta['quick'] = True
+    if mode == 'walk':
+        meta['mode'] = 'walk'
+    (d / 'meta.json').write_text(json.dumps(meta))
     return {'id': sid, 'group': group or sid}
 
 
@@ -237,9 +269,19 @@ def _size_warning(d):
         return hit[1]
     w = None
     try:
-        m = re.search(r'the phone placed it (\d+) mm from where the photos put it', f.read_text(errors='replace'))
+        text = f.read_text(errors='replace')
+        m = re.search(r'the phone placed it (\d+) mm from where the photos put it', text)
         if m and int(m.group(1)) > 100:
             w = {'kind': 'tracking', 'shift_mm': int(m.group(1))}
+        elif re.search(r'\[quick\] photo pairs with few matches', text):
+            # a quick scan whose neighbouring photos barely matched: that step's size is the phone's alone
+            w = {'kind': 'overlap'}
+        else:
+            # a walk-around scan whose limb was still being put in place during the wave that gives the size: 41 mm on a
+            # real arm (19 Dec), 3-5 % too big after the correction; printed hands on a stand: 5 mm at most
+            m = re.search(r'(\d+) mm during the wave', text)
+            if m and int(m.group(1)) > 15:
+                w = {'kind': 'moved', 'shift_mm': int(m.group(1))}
     except OSError:
         pass
     _WARN[str(d)] = (mt, w)
@@ -301,8 +343,22 @@ async def upload_chunk(sid: str, name: str = Form(...), index: int = Form(...), 
 
 
 @app.post('/api/scans/{sid}/start')
-def start(sid: str, arm: str = Form('')):
+def start(sid: str, arm: str = Form(''), files: str = Form('')):
+    """files (the walk-around scan sent piece by piece, /piece): what the phone has, {file name: size}. Anything missing
+    or cut short here is named back ({'ok': False, 'missing': [...]}) and nothing starts: the phone sends it again."""
     d = scan_dir(sid)
+    st = json.loads((d / 'status.json').read_text()) if (d / 'status.json').exists() else {}
+    if st.get('stage') not in (None, 'done', 'failed'):  # a start sent again after a lost answer: already on its way
+        return {'ok': True}
+    if files:
+        missing = []
+        for name, size in json.loads(files).items():
+            p = _walk_place(d, name)
+            if p is not None and (not p.exists() or p.stat().st_size != size):
+                missing.append(name)
+        if missing:
+            return {'ok': False, 'missing': missing}
+        _phone_meta(d)
     if not any((d / 'input').iterdir()):
         raise HTTPException(400, 'no images uploaded')
     if arm:  # the arm as the phone finally placed it (refined while scanning): every photo is cut out with it
@@ -311,6 +367,120 @@ def start(sid: str, arm: str = Form('')):
     (d / 'status.json').write_text(json.dumps({'stage': 'queued', 'progress': 0, 'position': jobs_q.qsize() + 1}))
     jobs_q.put(sid)
     return {'ok': True}
+
+
+@app.post('/api/scans/{sid}/frames')
+async def upload_frames(sid: str, file: UploadFile = File(...)):
+    """The walk-around scan's frame stream: a zip of f_<t_ns>.jpg grey frames + frames.json (see limbscan/frames.py)."""
+    import zipfile
+    d = scan_dir(sid) / 'frames'
+    d.mkdir(exist_ok=True)
+    tmp = d / '.upload.zip'
+    with open(tmp, 'wb') as o:
+        shutil.copyfileobj(file.file, o, 1 << 20)
+    n = 0
+    with zipfile.ZipFile(tmp) as z:
+        for info in z.infolist():
+            name = Path(info.filename).name
+            if re.fullmatch(r'f_\d{6,20}\.jpg|frames\.json', name) and info.file_size < 5 << 20:
+                (d / name).write_bytes(z.read(info))
+                n += 1
+    tmp.unlink()
+    return {'ok': True, 'files': n}
+
+
+def _walk_place(d, name):
+    """Where a file of a walk-around scan belongs in the scan d, by its name alone (None: not one of its files)."""
+    if re.fullmatch(r'f_\d{6,20}\.jpg|frames\.json|frames\.csv', name):
+        return d / 'frames' / name
+    if name == 'motion.csv.gz':
+        return d / name
+    if name == 'meta.json':
+        return d / 'phone.json'  # (what the phone says about the scan; the server's own meta.json stays: _phone_meta)
+    if re.fullmatch(r'[A-Za-z0-9_-]+\.(jpg|jpeg|json)', name):
+        return d / 'input' / name
+    return None
+
+
+def _phone_meta(d):
+    """What the phone wrote (device, photos, wave seconds, ...) under the server's own id, name, time and group."""
+    p = d / 'phone.json'
+    sent = json.loads(p.read_text()) if p.exists() else {}
+    meta = {**sent, **json.loads((d / 'meta.json').read_text()), 'mode': 'walk'}
+    tmp = d / 'meta.json.tmp'
+    tmp.write_text(json.dumps(meta)); tmp.replace(d / 'meta.json')
+
+
+@app.post('/api/scans/{sid}/piece')
+def upload_piece(sid: str, files: list[UploadFile] = File(...)):
+    """Files of a walk-around scan, sent while the phone is still taking it (22 Dec: with everything sent at the end the
+    user waited 4-8 s for the upload). Each file is put in its place whole, so one sent again just replaces itself. The
+    phone's /start names every file it has, and the scan starts only when they are all here."""
+    d = scan_dir(sid)
+    (d / 'frames').mkdir(exist_ok=True)
+    n = 0
+    for f in files:
+        p = _walk_place(d, Path(f.filename or '').name)
+        if p is None or (f.size or 0) > 30 << 20:
+            continue
+        tmp = d / f'.{uuid.uuid4().hex}'
+        with open(tmp, 'wb') as o:
+            shutil.copyfileobj(f.file, o, 1 << 20)
+        tmp.replace(p)
+        n += 1
+    return {'ok': True, 'files': n}
+
+
+@app.post('/api/scans/{sid}/walk')
+async def upload_walk(sid: str, file: UploadFile = File(...), part: int = Form(1), parts: int = Form(1)):
+    """The walk-around scan as the app saved it: one zip of input/ (the photos, each with its .json), frames/ (the
+    frame stream: f_<t_ns>.jpg, frames.json, frames.csv), motion.csv.gz and meta.json, sent in up to 99 parts (the
+    tunnel takes 100 MB at most). When the last part is in it is unpacked into the scan; then /start processes it."""
+    import zipfile
+    d = scan_dir(sid)
+    if not 1 <= part <= parts <= 99:
+        raise HTTPException(400, 'bad part')
+    up = d / 'upload'
+    up.mkdir(exist_ok=True)
+    with open(up / f'part{part:02d}', 'wb') as o:
+        shutil.copyfileobj(file.file, o, 1 << 20)
+    have = [up / f'part{k:02d}' for k in range(1, parts + 1)]
+    if not all(p.exists() for p in have):
+        return {'ok': True, 'complete': False}
+    joined = up / 'walk.zip'
+    with open(joined, 'wb') as o:
+        for p in have:
+            with open(p, 'rb') as i:
+                shutil.copyfileobj(i, o, 1 << 20)
+    photos = frames = 0
+    sent = {}
+    try:
+        with zipfile.ZipFile(joined) as z:
+            for info in z.infolist():
+                p = Path(info.filename)
+                if info.is_dir() or p.is_absolute() or '..' in p.parts or len(p.parts) > 2 or info.file_size > 30 << 20:
+                    continue
+                top, name = (p.parts[0] if len(p.parts) == 2 else ''), p.name
+                if top == 'input' and re.fullmatch(r'[A-Za-z0-9_.-]+\.(jpg|jpeg|json)', name):
+                    (d / 'input' / name).write_bytes(z.read(info))
+                    photos += not name.endswith('.json')
+                elif top == 'frames' and re.fullmatch(r'f_\d{6,20}\.jpg|frames\.json|frames\.csv', name):
+                    (d / 'frames').mkdir(exist_ok=True)
+                    (d / 'frames' / name).write_bytes(z.read(info))
+                    frames += name.endswith('.jpg')
+                elif not top and name == 'motion.csv.gz':
+                    (d / name).write_bytes(z.read(info))
+                elif not top and name == 'meta.json':
+                    sent = json.loads(z.read(info))
+    except (zipfile.BadZipFile, ValueError) as e:
+        shutil.rmtree(up, ignore_errors=True)
+        raise HTTPException(400, f'bad walk-around upload: {e}')
+    shutil.rmtree(up, ignore_errors=True)
+    meta = json.loads((d / 'meta.json').read_text())
+    # what the phone wrote (device, photos, wave seconds, ...) under the server's own id, name, time and group
+    meta = {**{k: v for k, v in sent.items() if isinstance(k, str)}, **meta, 'mode': 'walk'}
+    (d / 'meta.json').write_text(json.dumps(meta))
+    return {'ok': True, 'complete': True, 'photos': photos, 'frames': frames}
 
 
 @app.post('/api/scans/{sid}/motion')
@@ -337,9 +507,9 @@ def device_log(session: str = Form(...), text: str = Form(...)):
 async def upload_trace(file: UploadFile = File(...)):
     """A scan session's recording from the app (app/lib/trace): what the phone's tracking and hand finder saw and
     what the app did, frame by frame, for replaying the walk (app/test/replay). Kept in data/traces."""
-    name = re.sub(r'[^A-Za-z0-9_.-]', '_', file.filename or '')[:100]
-    if not name.endswith('.jsonl.gz'):
-        raise HTTPException(400, 'expected a .jsonl.gz recording')
+    name = file.filename or ''
+    if not re.fullmatch(r'trace_[0-9T-]{1,40}\.jsonl\.gz', name):
+        raise HTTPException(400, 'expected a trace_....jsonl.gz recording')
     data = await file.read()
     if len(data) > 50_000_000:
         raise HTTPException(413, 'recording too big')
@@ -392,7 +562,8 @@ def list_scans():
                         'warning': _size_warning(d) if st.get('stage') == 'done' else None})
         except Exception:
             continue
-    return out
+    # the newest first (by the folder names, test entries that start with a letter stood above every new scan)
+    return sorted(out, key=lambda s: s.get('created') or 0, reverse=True)
 
 
 @app.get('/api/scans/{sid}')
@@ -439,7 +610,10 @@ def list_photos(sid: str):
 @app.get('/api/scans/{sid}/photo/{name}')
 def get_photo(sid: str, name: str, size: int = 360, outline: int = 1):
     """One photo as a JPEG (thumbnail when size < full width), with the limb cut-out drawn in red when outline=1.
-    Cached on disk next to the scan."""
+    Around the limb it is blurred beyond recognising: anyone with the address can open this site, and photos of a real arm
+    can have a face behind it (22 Dec). Ten blocks across the photo: a face a third of it wide is left with three, people
+    still know a friend's from about seven. The photos on disk stay as they are. Cached on disk next to the scan, once
+    there is a cut-out, and made again when that changes."""
     import cv2
     import numpy as np
     d = scan_dir(sid)
@@ -449,21 +623,32 @@ def get_photo(sid: str, name: str, size: int = 360, outline: int = 1):
     if not src.exists():
         raise HTTPException(404)
     size = max(120, min(int(size), 2000))
-    cache = d / 'thumbs' / f'{Path(name).stem}_{size}_{int(bool(outline))}.jpg'
-    if not cache.exists():
-        img = cv2.imread(str(src))
-        h, w = img.shape[:2]
-        if outline:
-            m = cv2.imread(str(d / 'colmap' / 'mask_mvs' / (Path(name).stem + '.png')), cv2.IMREAD_GRAYSCALE)
-            if m is not None:
-                m = cv2.resize(m, (w, h), interpolation=cv2.INTER_NEAREST)
-                c, _ = cv2.findContours((m > 127).astype(np.uint8), cv2.RETR_LIST, cv2.CHAIN_APPROX_NONE)
-                cv2.drawContours(img, c, -1, (40, 40, 255), max(2, w // 360))
-        if size < w:
-            img = cv2.resize(img, (size, int(h * size / w)), interpolation=cv2.INTER_AREA)
+    cut = d / 'colmap' / 'mask_mvs' / (Path(name).stem + '.png')
+    cache = d / 'thumbs' / f'{Path(name).stem}_{size}_{int(bool(outline))}_limb2.jpg'
+    # private: the browser may keep it, the network in between (the tunnel's cache) not
+    keep = {'Cache-Control': 'private, max-age=3600'}
+    if cache.exists() and cut.exists() and cache.stat().st_mtime >= cut.stat().st_mtime:
+        return FileResponse(cache, media_type='image/jpeg', headers=keep)
+    img = cv2.imread(str(src))
+    h, w = img.shape[:2]
+    m = cv2.imread(str(cut), cv2.IMREAD_GRAYSCALE)
+    known = m is not None
+    m = (cv2.resize(m, (w, h), interpolation=cv2.INTER_NEAREST) > 127).astype(np.uint8) if known else np.zeros((h, w), np.uint8)
+    far = cv2.resize(img, (10, max(1, round(10 * h / w))), interpolation=cv2.INTER_AREA)
+    far = cv2.resize(far, (w, h), interpolation=cv2.INTER_LINEAR)
+    near = cv2.dilate(m, np.ones((w // 40 | 1,) * 2, np.uint8))
+    img = np.where(near[..., None] > 0, img, far)
+    if outline:
+        c, _ = cv2.findContours(m, cv2.RETR_LIST, cv2.CHAIN_APPROX_NONE)
+        cv2.drawContours(img, c, -1, (40, 40, 255), max(2, w // 360))
+    if size < w:
+        img = cv2.resize(img, (size, int(h * size / w)), interpolation=cv2.INTER_AREA)
+    jpg = cv2.imencode('.jpg', img, [cv2.IMWRITE_JPEG_QUALITY, 85])[1].tobytes()
+    if known:
         cache.parent.mkdir(exist_ok=True)
-        cv2.imwrite(str(cache), img, [cv2.IMWRITE_JPEG_QUALITY, 85])
-    return FileResponse(cache, media_type='image/jpeg', headers={'Cache-Control': 'max-age=3600'})
+        tmp = cache.with_suffix(f'.{os.getpid()}_{time.time_ns()}.tmp')
+        tmp.write_bytes(jpg); tmp.replace(cache)
+    return Response(jpg, media_type='image/jpeg', headers=keep if known else {'Cache-Control': 'no-store'})
 
 
 @app.post('/api/scans/{sid}/name')

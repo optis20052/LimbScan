@@ -1,0 +1,7 @@
+# limbgpu-gl + cuDSS, NVIDIA's sparse direct solver, through nvmath-python: the shape step's "large steps" solves on
+# the GPU (limbscan/irshape.py, SOLVER; without these it uses cholespy). --no-deps: the image's torch, numpy and CUDA
+# libraries stay as they are.
+#   podman build -t limbgpu-ds -f docker/Dockerfile.limbgpu-ds docker
+FROM localhost/limbgpu-gl:latest
+RUN pip install --no-cache-dir --no-deps nvidia-cudss-cu12==1.0.0.35 cuda-bindings==12.9.11 cuda-pathfinder==1.10.1 \
+        cuda-core==0.7.0 nvmath-python==1.1.0

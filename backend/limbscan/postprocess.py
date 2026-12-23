@@ -15,11 +15,15 @@ TABLE_CLEAR_MM = 12.0   # everything closer than this to the marker plane is tab
 
 QUALITY_GATE = os.environ.get('LIMBSCAN_QUALITY_GATE', '1') == '1'
 QUALITY_MIN = float(os.environ.get('LIMBSCAN_QUALITY_MIN', '0.9'))
+# and for a scan whose cameras posefit.py lined up with the outlines, which raises every overlap: good ones 0.96-0.98 (22 Dec,
+# 6 printed hands, 3 real arms); a real arm that moved too much 0.91, its wrist 9 mm bigger than in the good scan of the
+# same arm a minute later
+QUALITY_MIN_FIT = float(os.environ.get('LIMBSCAN_QUALITY_MIN_FIT', '0.94'))
 
 
 def _cameras(dense):
-    import pycolmap
-    rec = pycolmap.Reconstruction(Path(dense) / 'sparse')
+    from .models import read
+    rec = read(Path(dense) / 'sparse')  # (the stereo step's copy, when the files are the same)
     C, D = [], []
     for im in rec.images.values():
         T = im.cam_from_world()
@@ -64,7 +68,8 @@ def isolate(points, colors, normals, C, D, log=print, table=True):
 
 
 def _largest_component(mesh):
-    parts = mesh.split(only_watertight=False)
+    from . import fast
+    parts = fast.split(mesh)  # (mesh.split(only_watertight=False): the same pieces, faster)
     return max(parts, key=lambda p: p.area) if len(parts) else mesh
 
 
@@ -72,8 +77,11 @@ def _robust_planes(P, Q, k):
     """For each query point: robust local plane (centre c, normal n, median height) from its k neighbours in P
     (compiled, multi-core; identical to _robust_planes_np)."""
     from .fastgeo import robust_planes
+    from . import fast
     _, idx = cKDTree(P).query(Q, k=k, workers=-1)
-    return robust_planes(np.ascontiguousarray(P, dtype=np.float64), idx)
+    # (the same numbers to the bit in Rust, 1.5x faster; LAPACK's lock leaves more than 8 threads waiting, 22 Dec)
+    r = fast.robust_planes(P, idx, threads=8)
+    return r if r is not None else robust_planes(np.ascontiguousarray(P, dtype=np.float64), idx)
 
 
 def _robust_planes_np(P, Q, k, chunk=20000):
@@ -119,8 +127,30 @@ def skin_surface(P, k_wide=120, k=48, hair_mm=0.8):
     return P - Nn * own[:, None], keep
 
 
-def build_meshes(job, limb_pts, limb_col, C):
-    """Screened-Poisson watertight mesh from the isolated dense limb cloud."""
+def _face_out(Q, N, limb_pts, limb_nrm, C):
+    """Turns each connected piece of the oriented points as a whole so that it faces the photos that saw it (limb_nrm:
+    the stereo's own normals, which do; without them the nearest camera, which on a side with few photos can be one
+    from the other side). One sign for all pieces left 83 % of a forearm, seen in three pieces, inside out, and
+    the outline model then lost half the arm (22 Dec)."""
+    from scipy.sparse import csr_matrix
+    from scipy.sparse.csgraph import connected_components
+    _, idx = cKDTree(Q).query(Q, k=13, workers=-1)  # (orient_normals' own neighbours: one sign per piece of this graph)
+    k, lab = connected_components(csr_matrix((np.ones(idx[:, 1:].size, np.int8), idx[:, 1:].ravel(),
+                                              np.arange(0, idx[:, 1:].size + 1, 12)), shape=(len(Q),) * 2), directed=False)
+    if limb_nrm is not None and np.any(limb_nrm):
+        out = limb_nrm[cKDTree(limb_pts).query(Q, workers=-1)[1]]
+    else:
+        out = C[cKDTree(C).query(Q)[1]] - Q
+    out = (out * N).sum(1) > 0
+    n = np.bincount(lab, minlength=k)
+    good = np.bincount(lab, weights=out, minlength=k)
+    return np.where((good < 0.5 * n)[lab][:, None], -N, N), int((good < 0.5 * n).sum()), k
+
+
+def build_meshes(job, limb_pts, limb_col, C, parts=False, limb_nrm=None):
+    """Screened-Poisson watertight mesh from the isolated dense limb cloud. parts: keep every piece of the surface, not
+    only the largest (few photos: stereo leaves the hand in pieces, and half of it was dropped, 18 Dec).
+    limb_nrm: the points' normals from the stereo, towards the photos that saw them."""
     pc = o3d.geometry.PointCloud(o3d.utility.Vector3dVector(limb_pts))
     pc.colors = o3d.utility.Vector3dVector(limb_col / 255.0)
     pc = pc.voxel_down_sample(0.7)
@@ -131,28 +161,45 @@ def build_meshes(job, limb_pts, limb_col, C):
         pc = o3d.geometry.PointCloud(o3d.utility.Vector3dVector(Ps)); pc.colors = o3d.utility.Vector3dVector(cols)
         job.log(f'[mesh] hair-robust skin surface: {(~keep).sum()} hair/stray points removed, rest projected to skin')
     # surfaces have ~60 neighbours within 3 mm at 0.7 mm spacing, noise strands/spikes ~10: drop them
-    pc, _ = pc.remove_radius_outlier(nb_points=22, radius=3.0)
+    pc, _ = pc.remove_radius_outlier(nb_points=10 if parts else 22, radius=3.0)
     lab = np.array(pc.cluster_dbscan(eps=2.5, min_points=8))
     if lab.max() >= 0:
-        pc = pc.select_by_index(np.where(lab == np.bincount(lab[lab >= 0]).argmax())[0])
+        n = np.bincount(lab[lab >= 0])
+        big = np.where(n >= 0.02 * n.max())[0] if parts else [n.argmax()]
+        pc = pc.select_by_index(np.where(np.isin(lab, big))[0])
     pc.estimate_normals(o3d.geometry.KDTreeSearchParamHybrid(radius=4, max_nn=40))
     from .fastgeo import orient_normals
     Q = np.asarray(pc.points)
     N = orient_normals(Q, np.asarray(pc.normals))  # consistent signs (open3d's tangent-plane MST is 12x slower)
+    N, turned, k = _face_out(Q, N, limb_pts, limb_nrm, C)
     pc.normals = o3d.utility.Vector3dVector(N)
-    _, ci = cKDTree(C).query(Q)  # global sign: surface faces the cameras
-    if (((C[ci] - Q) * N).sum(1) > 0).mean() < 0.5:
-        pc.normals = o3d.utility.Vector3dVector(-N)
-    job.log(f'[mesh] {len(Q)} oriented points')
-    # single-threaded: the multi-threaded solver sums in a different order each run, so identical photos would not
-    # give an identical mesh (a few seconds slower, but repeatable)
-    pm, _ = o3d.geometry.TriangleMesh.create_from_point_cloud_poisson(pc, depth=int(os.environ.get('LIMBSCAN_POISSON_DEPTH', 8)), scale=1.1, linear_fit=True, n_threads=1)
+    job.log(f'[mesh] {len(Q)} oriented points in {k} piece(s), {turned} turned to face the photos')
+    # 8 threads (22 Dec): 0.35 s instead of 0.74. The multi-threaded solver sums in a different order each run, so the
+    # mesh differs from run to run by up to 0.3 um (mean 0.0003 um, same vertices and faces); the scan's result is not
+    # repeatable to the bit anyway (the GPU steps after the outline hull). LIMBSCAN_MESH_POISSON_THREADS=1: one thread,
+    # this mesh repeatable to the bit (for comparing two versions of the code run by run)
+    pm, _ = o3d.geometry.TriangleMesh.create_from_point_cloud_poisson(
+        pc, depth=int(os.environ.get('LIMBSCAN_POISSON_DEPTH', 8)), scale=1.1, linear_fit=True,
+        n_threads=int(os.environ.get('LIMBSCAN_MESH_POISSON_THREADS', '8')))
     tree = cKDTree(Q)
-    closed = _largest_component(trimesh.Trimesh(np.asarray(pm.vertices), np.asarray(pm.triangles)))
+    # the closed Poisson solid (its largest piece) is needed only when the outline hull fails (or with
+    # LIMBSCAN_HULL_BLEND): made then, from copies of the same arrays (the same mesh), not on every scan's path (0.1 s)
+    pv, pt = np.array(pm.vertices), np.array(pm.triangles)
+    got = []
+
+    def closed():
+        if not got:
+            got.append(_largest_component(trimesh.Trimesh(pv, pt)))
+        return got[0]
     w = trimesh.Trimesh(np.asarray(pm.vertices), np.asarray(pm.triangles))
     d, _ = tree.query(w.vertices)
     w.update_faces((d < 10.0)[w.faces].all(1)); w.remove_unreferenced_vertices()
-    w = _largest_component(w)
+    if parts:
+        from . import fast
+        c = fast.split(w)
+        w = trimesh.util.concatenate([x for x in c if len(x.faces) >= 0.01 * max(len(y.faces) for y in c)])
+    else:
+        w = _largest_component(w)
     # "surface" = only where real data exists (no hole filling), for inspection
     surf = w.copy()
     d, _ = tree.query(surf.vertices)
@@ -162,7 +209,7 @@ def build_meshes(job, limb_pts, limb_col, C):
         _, idx = tree.query(m.vertices)
         m.visual.vertex_colors = np.c_[cols[idx] * 255, np.full(len(idx), 255)].astype(np.uint8)
     job.log(f'[mesh] {len(w.faces)} faces, watertight={w.is_watertight}')
-    return surf, w, closed
+    return surf, w, closed  # (closed: a function giving the closed solid, made on its first call)
 
 
 def _quadric_denoise(V, mask, k=110, iters=4, chunk=8000, support_mm=2.0):
@@ -235,11 +282,42 @@ def _smooth_forearm(m, cl, wrist_s, iters=int(os.environ.get("LIMBSCAN_FOREARM_S
     m.vertices = V
 
 
-def clean_model(job, closed, surf, cl, faces=400000, wrist_s=None):
+def _cut_across(m, place, way, joint=None):
+    """m closed with a flat cap at the plane (place, way), what lies beyond it gone. joint: (place, way) of a ring below a bent
+    joint; then only what lies beyond that ring is cut (the hand can reach past the plane)."""
+    hold = None
+    if joint is not None:
+        from .measure import far_side
+        hold = np.ones(len(m.vertices), bool)
+        hold[m.faces[far_side(m, *joint)]] = False
+        m = m.copy()
+        m.vertices = m.vertices - 1000.0 * hold[:, None] * way  # (out of the plane's way, and back)
+    cut = m.slice_plane(place, -way, cap=True)
+    if hold is not None:
+        V = np.array(cut.vertices)
+        V[(V - place) @ way < -500.0] += 1000.0 * way
+        cut = trimesh.Trimesh(V, cut.faces, process=False)
+    return cut
+
+
+def clean_model(job, closed, surf, cl, faces=400000, wrist_s=None, end=None, joint=None):
     """Closed Poisson solid -> flat cut across the limb at the proximal end of the measured centreline
-    (removes the ragged elbow end / Poisson balloon), capped, decimated, lightly smoothed. Watertight."""
+    (removes the ragged elbow end / Poisson balloon), capped, decimated, lightly smoothed. Watertight.
+    end: (place, direction) of that cut when it is known (measure.forearm_end, or past_joint with joint: the cut below it)."""
     m = decimate(closed, faces * 2) if len(closed.faces) > faces * 2 else closed
     wt_steps = [('poisson', m.is_watertight)]
+    if end is not None:
+        smooth = m.copy()  # (smoothed before the cut: after it, its edge frays)
+        trimesh.smoothing.filter_taubin(smooth, iterations=10)
+        _smooth_forearm(smooth, cl, wrist_s)
+        for back in (0.0, 1.0, 2.0, 4.0, 7.0):  # (a fold just there can leave the cap open: a little further down then)
+            try:
+                cut = _largest_component(_cut_across(smooth, end[0] - back * end[1], end[1], joint))
+            except Exception:  # noqa: BLE001
+                continue
+            if len(cut.faces) > 1000 and cut.is_watertight:
+                return _finish_model(job, cut, surf, faces, wt_steps + [(f'cut -{back:.0f} mm', True)])
+        job.log('[model] no closed cut below the elbow: cut at the end of the arm instead')
     from .measure import extend_past_elbow
     ext = extend_past_elbow(surf, cl)
     if len(ext) and len(cl) >= 6:
@@ -311,13 +389,37 @@ def clean_model(job, closed, surf, cl, faces=400000, wrist_s=None):
     trimesh.smoothing.filter_taubin(m, iterations=10)  # in place: same triangles, so it stays closed
     _smooth_forearm(m, full_cl, wrist_s)
     wt_steps.append(('smooth', m.is_watertight))
+    return _finish_model(job, m, surf, faces, wt_steps)
+
+
+def _finish_model(job, m, surf, faces, wt_steps):
+    """The cut, smoothed solid closed, decimated and coloured: the model as it is exported (clean_model)."""
     trimesh.repair.fill_holes(m)
     m = decimate_plain(m, faces)
     wt_steps.append(('decimate', m.is_watertight))
     job.log(f'[model] watertight by step: {wt_steps}')
     _, idx = cKDTree(surf.vertices).query(m.vertices)
     m.visual.vertex_colors = surf.visual.vertex_colors[idx]
-    job.log(f'[model] clean model: {len(m.faces)} faces, watertight={m.is_watertight}, volume {m.volume / 1000:.0f} ml')
+    from . import fast
+    job.log(f'[model] clean model: {len(m.faces)} faces, watertight={m.is_watertight}, volume {fast.volume(m) / 1000:.0f} ml')
+    return m
+
+
+def _own_cap(mesh, place, way):
+    """A copy for the screen in which the flat cut end (the last there is of the model along `way`, round `place`) has corners and
+    one colour of its own: shaded with the skin's, its edge looks rounded and its long triangles streaked."""
+    F = np.asarray(mesh.faces)
+    q = np.asarray(mesh.vertices) - place
+    d = np.where(np.linalg.norm(q, axis=1) < 120, q @ way, -np.inf)  # (with an elbow the hand can reach further than the cut)
+    cap = (d[F] > d.max() - 1e-3).all(1)
+    if not cap.any():
+        return mesh
+    i, k = np.unique(F[cap], return_inverse=True)
+    F = F.copy()
+    F[cap] = len(mesh.vertices) + k.reshape(-1, 3)
+    m = trimesh.Trimesh(np.vstack([mesh.vertices, np.asarray(mesh.vertices)[i]]), F, process=False)
+    col = np.asarray(mesh.visual.vertex_colors)
+    m.visual.vertex_colors = np.vstack([col, np.tile(np.median(col[i], 0).astype(col.dtype), (len(i), 1))])
     return m
 
 
@@ -438,15 +540,18 @@ def finalize(job, dense, scale_stats):
     P, col, N = merge_pieces(job, P, col, N, scale_stats)
     C, D = _cameras(dense)
     sel, focus = isolate(P, col, N, C, D, log=job.log, table=scale_stats.get('mode') != 'arm')
-    surf, full, closed = build_meshes(job, P[sel], col[sel], C)
+    walk = bool(getattr(job, 'walk', False))  # walk-around scan: 20-30 photos from one height
+    surf, full, closed = build_meshes(job, P[sel], col[sel], C, parts=walk, limb_nrm=N[sel])
     surf = decimate(surf, 600000)
     masks = job.root / 'colmap' / 'mask_mvs'
     if scale_stats.get('mode') == 'arm' and masks.exists() and os.environ.get('LIMBSCAN_HULL', '1') == '1':
         # the shape from the limb's outlines in every photo (texture-free, closed), stereo only for hollows:
         # stereo alone is lumpy and full of holes on smooth skin / plain surfaces
+        from . import shape
         from .hull import limb_hull
+        look = shape.FarLook(job, job.log) if walk and shape.FORM and shape.available() else None
         try:
-            h = limb_hull(job.root / 'colmap' / 'metric', masks, surf, closed, log=job.log)
+            h = limb_hull(job.root / 'colmap' / 'metric', masks, surf, closed, log=job.log, hollows=full if walk else None, look=look)
         except Exception as e:  # noqa: BLE001
             job.log(f'[hull] failed ({e}): keeping the stereo surface')
             h = None
@@ -454,17 +559,17 @@ def finalize(job, dense, scale_stats):
             # the photos do not agree on one shape: the limb moved or the fingers changed during the scan. A model
             # from the stereo surface alone would look plausible and be wrong - say so instead (medical use)
             raise RuntimeError('The hand moved or the fingers changed position during the scan: the photos do not '
-                               'show one shape. Scan again with the elbow resting on a table, the fingers spread and '
-                               'kept completely still.')
+                               'show one shape. Scan again with the elbow resting on a table and the hand kept '
+                               'completely still.')
         model = None
         if h is not None:
-            from . import shape
-            if shape.available() and shape.CAMFIX:
+            # (walk: the last photos sat 5-10 px off, 18 Dec; not when posefit.py lined them up before the stereo already)
+            if shape.available() and (shape.CAMFIX or (walk and shape.CAMFIX_WALK and not getattr(job, 'posefit', False))):
                 # cameras lined up with the outlines first, then the outline model carved again with them
                 try:
                     model = shape.fix_cameras(job, h, log=job.log)
                     if model is not None:
-                        h2 = limb_hull(model, masks, surf, closed, log=job.log)
+                        h2 = limb_hull(model, masks, surf, closed, log=job.log, hollows=full if walk else None, look=look)
                         if h2 is not None:
                             h = h2
                         else:
@@ -473,28 +578,71 @@ def finalize(job, dense, scale_stats):
                     job.log(f'[camfix] failed ({e}): keeping the cameras')
                     model = None
         if h is not None:
+            if getattr(job, 'posefit', False) and os.environ.get('LIMBSCAN_LAY_ON', '1') == '1':
+                from . import posefit
+                h = posefit.lay_on(job, h, log=job.log)
             surf = closed = h
-            # the hollows the outlines cannot see (palm, knuckles, thumb web) from the torch shading, on the GPU
-            from . import shape
+
+            def during_gpu():
+                # work for the steps after it, begun while the GPU shape step leaves the CPU idle (22 Dec): the
+                # measuring's worker processes started, and the texture's photo work (no mesh needed: photos and
+                # cut-outs are final by now), which colorize takes from here at the end
+                if os.environ.get('LIMBSCAN_SECTION_POOL', '1') == '1':
+                    from .measure import SectionPool
+                    job.sec_pool = SectionPool()
+                if (job.root / 'images').exists():
+                    import pycolmap
+                    from .texture import prefetch
+                    names = [im.name for im in pycolmap.Reconstruction(str(job.root / 'colmap' / 'metric')).images.values()]
+                    job.tex_pre = prefetch(job.root / 'images', masks, names)
+            # the skin itself, from what the photos show (walk-around scans: irform.py; else, or when that fails, from the
+            # torch shading), on the GPU
             if shape.available():
+                r = None
                 try:
-                    r = shape.refine(job, h, log=job.log, model=model)
+                    if look is not None:
+                        r = shape.form(job, h, look, log=job.log, model=model, on_gpu=during_gpu)
+                except Exception as e:  # noqa: BLE001
+                    job.log(f'[shape] failed ({e})')
+                try:
+                    if r is None:
+                        r = shape.refine(job, h, log=job.log, model=model, max_ratio=1.08 if walk else 1.03,
+                                         on_gpu=during_gpu if look is None else None, normals_=look is None)
                 except Exception as e:  # noqa: BLE001
                     job.log(f'[shape] failed ({e}): keeping the outline hull')
-                    r = None
                 if r is not None:
                     h.export(out / 'limb_hull.ply')
                     surf = closed = r
+    return finish_surface(job, surf, closed() if callable(closed) else closed, scale_stats, dense=dense, points=P[sel])
+
+
+def _part(job):
+    """What the model is to hold, as chosen on the phone before the scan ('part' in meta.json): 'forearm' (the hand and the
+    forearm), 'elbow' (past the elbow as well)."""
+    try:
+        return json.loads((job.root / 'meta.json').read_text()).get('part') or 'forearm'
+    except (OSError, ValueError, AttributeError):
+        return 'forearm'
+
+
+def finish_surface(job, surf, closed, scale_stats, dense=None, quality_min=None, points=None):
+    """From the limb's surface (mm, the metric model's frame) to the results: quality check against the photos
+    (quality_min: the least median overlap, default QUALITY_MIN), measurements along the hand -> forearm axis, the
+    exported watertight model, photo colour, evidence and the summary. Shared by the full scan (finalize) and the
+    few-photo scan (fvrun). points: the stereo's, where there are any (measure.forearm_end)."""
+    out = job.root / 'result'
+    out.mkdir(exist_ok=True)
+    masks = job.root / 'colmap' / 'mask_mvs'
     surf.export(out / 'limb_surface.ply')
+    from concurrent.futures import ThreadPoolExecutor
+    quality = None
     if QUALITY_GATE and (job.root / 'colmap' / 'masks_tracked').exists():
+        # checked beside the measuring below (its cut-outs and drawing work without the interpreter lock), its verdict
+        # taken before anything is measured or exported (22 Dec)
         from .quality import photo_agreement
-        med, per = photo_agreement(job.root / 'colmap' / 'metric', masks, surf)
-        if med is not None:
-            job.log(f'[quality] the model matches its photos: median overlap {med:.3f}, worst {min(per.values()):.3f}')
-            if med < QUALITY_MIN:
-                raise RuntimeError(f'The model does not match its own photos (overlap {med:.2f}, good scans 0.95+): the '
-                                   'hand moved or the fingers changed position during the scan. Scan again with the '
-                                   'elbow resting on a table, the fingers spread and kept completely still.')
+        qx = ThreadPoolExecutor(1)
+        quality = qx.submit(photo_agreement, job.root / 'colmap' / 'metric', masks, surf)
+        qx.shutdown(wait=False)
     # measure on real data only; unseen arcs are completed per section (see measure._complete_polar)
     tip = axis = None
     lmf, model = job.root / 'hand_landmarks.json', job.root / 'colmap' / 'metric'
@@ -510,7 +658,37 @@ def finalize(job, dense, scale_stats):
         if arm is not None:
             tip = np.asarray(arm['b'], float)
             axis = (np.asarray(arm['wrist'], float), np.asarray(arm['a'], float) - np.asarray(arm['b'], float))
-    meas = measure(surf, tip=tip, axis=axis)
+    # a walk-around scan films the hand and the forearm: at the bent elbow the photos stop showing the arm all round, and
+    # what the model has there is made up (a stump, a hollow; 23 Dec). It ends below it, cut straight; when the elbow is asked
+    # for, across the upper arm instead, just before the end of what the photos show of it (past). Measured is the forearm
+    # all the same
+    end = past = None
+    with_elbow = _part(job) == 'elbow'
+    if axis is not None and getattr(job, 'walk', False):
+        from .measure import forearm_end, past_joint
+        end = forearm_end(surf, *axis, points=points)
+        if end is not None and with_elbow and points is not None:
+            past = past_joint(surf, end, points)
+        if end is not None:
+            job.log(f'[model] the forearm followed to {end[2]:.0f} mm above the wrist, just below the elbow' +
+                    (f'; the model goes on past the elbow, with {past[2]:.0f} mm of the upper arm ({past[3]:.0f} % of that '
+                     'part measured)' if past else ': cut there') +
+                    (' (too little of the elbow and the upper arm in the photos)' if with_elbow and not past else ''))
+    pool, job.sec_pool = getattr(job, 'sec_pool', None), None
+    try:
+        meas = measure(surf, tip=tip, axis=axis, pool=pool, end=None if end is None else end[0])
+    finally:
+        if pool is not None:
+            pool.close()
+    if quality is not None:
+        med, per = quality.result()
+        if med is not None:
+            job.log(f'[quality] the model matches its photos: median overlap {med:.3f}, worst {min(per.values()):.3f}')
+            least = QUALITY_MIN_FIT if getattr(job, 'posefit', False) else QUALITY_MIN
+            if med < (least if quality_min is None else quality_min):
+                raise RuntimeError(f'The model does not match its own photos (overlap {med:.2f}, good scans 0.95+): the '
+                                   'hand moved or the fingers changed position during the scan. Scan again with the '
+                                   'elbow resting on a table and the hand kept completely still.')
     if meas['length_mm'] < 120:
         raise RuntimeError(f"Only a small part of the limb could be reconstructed ({meas['length_mm']:.0f} mm long). "
                            'Usually the arm or hand moved during the scan, or the light was behind the arm. '
@@ -523,28 +701,34 @@ def finalize(job, dense, scale_stats):
     np.save(out / 'centreline.npy', cl)
     # the exported model: closed, watertight, cut flat at the proximal end of the measured limb (like clinical
     # scanners), lightly smoothed, with real photo colour
-    wt = clean_model(job, closed, surf, cl, wrist_s=meas['landmarks'].get('wrist', {}).get('s_mm'))
-    wt.export(out / 'limb.ply')
-    wt.export(out / 'limb.stl')
-    wt.export(out / 'limb.obj')
+    cut = past or end
+    wt = clean_model(job, closed, surf, cl, wrist_s=meas['landmarks'].get('wrist', {}).get('s_mm'), end=cut,
+                     joint=end[:2] if past else None)
+    # the exported model's files written beside the colouring below (from a copy: colouring paints `disp`, which can
+    # be `wt` itself); all written before the scan is done (22 Dec)
+    wx = ThreadPoolExecutor(1)
+    wt_files = wx.submit(lambda m: [m.export(out / f) for f in ('limb.ply', 'limb.stl', 'limb.obj')], wt.copy())
+    wx.shutdown(wait=False)
     disp = decimate(wt, 150000)
     try:
         from .texture import colorize
         model, masks = job.root / 'colmap' / 'metric', job.root / 'colmap' / 'mask_mvs'
         if model.exists() and masks.exists() and (job.root / 'images').exists():
             # the full-size photos (the stereo copies are small and grey-painted around the limb)
-            disp = colorize(disp, model, job.root / 'images', masks, log=job.log)
-        else:
-            disp = colorize(disp, dense / 'sparse', dense / 'images', log=job.log)
+            disp = colorize(disp, model, job.root / 'images', masks, log=job.log, pre=getattr(job, 'tex_pre', None))
+        elif dense is not None:
+            disp = colorize(disp, Path(dense) / 'sparse', Path(dense) / 'images', log=job.log)
     except Exception as e:
         job.log(f'[texture] skipped: {e}')
+    job.tex_pre = None
+    wt_files.result()
     seen = disp.metadata.pop('seen', None)  # (not into the exported files)
-    disp.export(out / 'limb.glb')
+    (disp if cut is None else _own_cap(disp, *cut[:2])).export(out / 'limb.glb')
     disp.export(out / 'limb_textured.ply')
     if seen is not None:
         from .texture import evidence
         ev, meas['evidence'] = evidence(disp, seen)
-        ev.export(out / 'evidence.glb')
+        (ev if cut is None else _own_cap(ev, *cut[:2])).export(out / 'evidence.glb')
         job.log(f"[evidence] {meas['evidence']['pct_well_seen']}% of the surface seen head-on by 4+ photos, "
                 f"{meas['evidence']['pct_weak']}% by 2-3, {meas['evidence']['pct_unseen']}% by fewer")
     meas['scale'] = {k: v for k, v in scale_stats.items() if k != 'edge_lengths_mm'}
@@ -556,5 +740,9 @@ def finalize(job, dense, scale_stats):
     summary = {'length_mm': round(meas['length_mm'], 1), 'volume_ml': round(meas['volume_ml'], 1),
                **{f'{k}_girth_mm': round(v['girth_mm'], 1) for k, v in lm.items()},
                'scale_check_pct': scale_stats.get('edge_vs_sheet_pct'), 'data_coverage_pct': round(coverage, 1)}
+    if with_elbow and end is not None:
+        summary['elbow'] = bool(past)  # (asked for: is it in the model?)
+        if past:
+            summary['elbow_seen_pct'] = round(past[3])
     job.log(f'[result] {summary}')
     return summary

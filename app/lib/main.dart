@@ -7,11 +7,7 @@ import 'theme.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  SystemChrome.setSystemUIOverlayStyle(const SystemUiOverlayStyle(
-    statusBarColor: Colors.transparent,
-    statusBarIconBrightness: Brightness.light,
-    systemNavigationBarColor: C.bg,
-  ));
+  SystemChrome.setSystemUIOverlayStyle(kLightBars);
   final config = await AppConfig.load();
   runApp(LimbScanApp(config: config));
 }
@@ -22,7 +18,7 @@ class LimbScanApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => MaterialApp(
-        title: 'LimbScan',
+        title: 'Spentys',
         debugShowCheckedModeBanner: false,
         theme: buildTheme(),
         home: HomeScreen(config: config),
